@@ -1676,3 +1676,349 @@ def flood_pct_csv(
           f"> 0: {(df.flood_pct > 0).mean():.0%} delle serie", flush=True)
     project_work.log_artifact(name=output_name, source=out, kind="artifact")
     return f"TERMINATO -> {output_name} ({len(df)} serie)"
+
+
+
+
+@handler()
+def confronto_sorgenti(
+    job_name: str = "confronto_sorgenti",
+    dataset_standard: str = "Standard",
+    dataset_anomalies: str = "test",
+    n_series: int = 400,
+    istanti: str = "0,1",                                   # istanti prima dell'alluvione (alluvione = 2)
+    n_images: int = 4,
+    nomi_sar: str = "VV,VH",                                # ordine dei canali SAR nella cache
+    nomi_opt: str = "B2,B3,B4,B5,B6,B7,B8,B8A,B11,B12",     # ordine dei canali OPT nella cache: VERIFICALO
+    emsr_dal_2022: int = 560,                               # primo numero EMSR considerato 2022+ (approssimato)
+    soglia_piatta: float = 1e-4,                            # std sotto cui un istante è "piatto" (immagine nera/vuota)
+    seed: int = 0,
+):
+    ist = [int(s) for s in istanti.split(",")]
+    MOD = {"SAR": nomi_sar.split(","), "OPT": nomi_opt.split(",")}
+    if not all(0 <= t < n_images for t in ist):
+        raise Exception(f"istanti {ist} fuori da 0..{n_images - 1}")
+    for mod, nomi in MOD.items():
+        if not len(nomi) != n_images:
+            raise Exception(f"{mod}: {len(nomi)} canali come n_images, assi non riconoscibili dalla forma")
+
+    project_data = dh.get_project("datasets")
+    project_work = dh.get_project("floods")
+
+    # ---------- download (come negli altri job) ----------
+    print(f"Download normali: {dataset_standard}", flush=True)
+    normal_path = project_data.get_artifact(f"{dataset_standard}").download(
+        f"/data/{dataset_standard}")
+    print(f"Download anomale: {dataset_anomalies}", flush=True)
+    anom_path = project_data.get_artifact(dataset_anomalies).download(f"/data/{dataset_anomalies}")
+
+    def indice(radice, mod):
+        idx = {}
+        for part_path in sorted(glob(os.path.join(radice, mod, "part*.zip"))):
+            with zipfile.ZipFile(part_path, "r") as z:
+                for n in z.namelist():
+                    if n.endswith(".npy"):
+                        idx[n[:-4]] = part_path
+        if not idx:
+            raise Exception(f"nessun .npy {mod} trovato in {radice}")
+        return idx
+
+    IDX = {mod: (indice(normal_path, mod), indice(anom_path, mod)) for mod in MOD}
+    comuni = sorted(set.intersection(*(set(iN) & set(iA) for iN, iA in IDX.values())))
+    print(f"OK -> ID in comune (entrambe le modalità, entrambi i dataset): {len(comuni)}", flush=True)
+    if not comuni:
+        raise Exception("nessun ID in comune tra normali e anomale: controlla il formato degli ID")
+    random.seed(seed)
+    campione = random.sample(comuni, min(n_series, len(comuni)))
+    print(f"OK -> {len(campione)} serie campionate", "\n", flush=True)
+
+    def leggi(part_path, ID, n_ch):
+        with zipfile.ZipFile(part_path, "r") as z:
+            arr = np.load(io.BytesIO(z.read(f"{ID}.npy"))).astype(np.float32)
+        if not arr.ndim == 4:
+            raise Exception(f"{ID}: attesi 4 assi, forma {arr.shape}")
+        a_t = [i for i, s in enumerate(arr.shape) if s == n_images]
+        a_c = [i for i, s in enumerate(arr.shape) if s == n_ch]
+        if not (len(a_t) == 1 and len(a_c) == 1):
+            raise Exception(f"{ID}: impossibile riconoscere tempo/canali dalla forma {arr.shape}")
+        spaziali = [i for i in range(4) if i not in (a_t[0], a_c[0])]
+        return np.transpose(arr, (a_t[0], a_c[0], *spaziali))       # (tempo, canali, H, W)
+
+    def num_emsr(ID):
+        try:
+            return int(ID.split("_")[0].replace("EMSR", ""))
+        except ValueError:
+            return -1
+
+    # ---------- statistiche per serie, modalità, istante, canale ----------
+    righe, piatte, forme = [], [], set()
+    for k, ID in enumerate(campione):
+        for mod, nomi in MOD.items():
+            iN, iA = IDX[mod]
+            xN, xA = leggi(iN[ID], ID, len(nomi)), leggi(iA[ID], ID, len(nomi))
+            forme.add((mod, xN.shape, xA.shape))
+            for t in range(n_images):                                 # immagini piatte: tutti gli istanti
+                for ds, x in (("N", xN), ("A", xA)):
+                    piatte.append({"ID": ID, "mod": mod, "dataset": ds, "istante": t,
+                                   "piatta": bool(np.nanstd(x[t], axis=(1, 2)).max() < soglia_piatta)})
+            for t in ist:
+                for c, nome in enumerate(nomi):
+                    vN = xN[t, c][np.isfinite(xN[t, c])]
+                    vA = xA[t, c][np.isfinite(xA[t, c])]
+                    if not (vN.size and vA.size):
+                        continue
+                    pN, pA = np.percentile(vN, [10, 50, 90]), np.percentile(vA, [10, 50, 90])
+                    righe.append({
+                        "ID": ID, "evento": ID.split("_")[0], "periodo": "2022+" if num_emsr(ID) >= emsr_dal_2022 else "pre-2022",
+                        "mod": mod, "istante": t, "canale": nome,
+                        "mediana_N": pN[1], "mediana_A": pA[1],
+                        "contrasto_N": pN[2] - pN[0], "contrasto_A": pA[2] - pA[0],
+                        "std_N": vN.std(), "std_A": vA.std(),
+                    })
+        if (k + 1) % 50 == 0:
+            print(f"  {k + 1}/{len(campione)} serie lette", flush=True)
+    print(f"forme (modalità, normali, anomale): {forme}", "\n", flush=True)
+
+    df = pd.DataFrame(righe)
+    df["diff_mediana"] = df["mediana_A"] - df["mediana_N"]
+    df["diff_contrasto"] = df["contrasto_A"] - df["contrasto_N"]
+    df["rapporto_std"] = df["std_A"] / df["std_N"].where(df["std_N"] > 0)
+
+    def riassumi(g, chiavi):
+        out = []
+        for misura, rif in (("diff_mediana", "mediana_N"), ("diff_contrasto", "contrasto_N")):
+            v = g[misura].to_numpy()
+            if len(v) < 2:
+                continue
+            se = v.std(ddof=1) / np.sqrt(len(v))
+            out.append({**chiavi, "misura": misura, "n": len(v), "media": float(v.mean()),
+                        "ic95_basso": float(v.mean() - 1.96 * se), "ic95_alto": float(v.mean() + 1.96 * se),
+                        "% positivi": float(100 * (v > 0).mean()),
+                        "d": float(v.mean() / g[rif].std(ddof=1))})
+        r = g["rapporto_std"].dropna()
+        out.append({**chiavi, "misura": "rapporto_std (mediana)", "n": len(r), "media": float(r.median()),
+                    "% positivi": float(100 * (r > 1).mean())})
+        return out
+
+    # riepilogo per modalità, istante, canale
+    rie = pd.DataFrame([r for (mod, t, c), g in df.groupby(["mod", "istante", "canale"])
+                        for r in riassumi(g, {"mod": mod, "istante": int(t), "canale": c})])
+    # ottico: confronto prima / dopo il 2022 (offset +1000)
+    rie_periodo = pd.DataFrame([r for (c, p), g in df[df["mod"] == "OPT"].groupby(["canale", "periodo"])
+                                for r in riassumi(g, {"canale": c, "periodo": p}) if r["misura"] == "diff_mediana"])
+
+    per_evento = df.groupby(["mod", "canale", "evento"])["diff_mediana"].mean()
+    coerenza = per_evento.groupby(["mod", "canale"]).apply(lambda s: float((np.sign(s) == np.sign(s.median())).mean()))
+    med = df.groupby(["mod", "canale"])[["mediana_N", "mediana_A"]].median()
+    pia = pd.DataFrame(piatte).groupby(["mod", "dataset", "istante"])["piatta"].mean().unstack() * 100
+
+    pd.set_option("display.width", 220)
+    print("mediane per canale (normali, anomale):\n", med.round(4).to_string(), "\n", flush=True)
+    print("% istanti piatti (immagini nere o vuote):\n", pia.round(1).to_string(), "\n", flush=True)
+    print("coerenza del segno tra eventi:\n", coerenza.round(2).to_string(), "\n", flush=True)
+    print("===== RIEPILOGO =====\n", rie.round(4).to_string(index=False), "\n", flush=True)
+    print("===== OTTICO PRIMA / DOPO 2022 =====\n", rie_periodo.round(4).to_string(index=False), flush=True)
+
+    # ---------- salvataggio ----------
+    out_root = f"/data/confronto_sorgenti_{job_name}"
+    shutil.rmtree(out_root, ignore_errors=True)
+    os.makedirs(out_root)
+    df.to_csv(os.path.join(out_root, "per_serie.csv"), index=False)
+    rie.to_csv(os.path.join(out_root, "riepilogo.csv"), index=False)
+    rie_periodo.to_csv(os.path.join(out_root, "ottico_per_periodo.csv"), index=False)
+    per_evento.to_csv(os.path.join(out_root, "per_evento.csv"))
+    pd.DataFrame(piatte).to_csv(os.path.join(out_root, "istanti_piatti.csv"), index=False)
+    with open(os.path.join(out_root, "parametri.json"), "w") as f:
+        json.dump({"job_name": job_name, "dataset_standard": dataset_standard, "dataset_anomalies": dataset_anomalies,
+                   "n_series": len(campione), "istanti": ist, "canali": MOD, "emsr_dal_2022": emsr_dal_2022,
+                   "seed": seed, "forme": [str(f) for f in forme]}, f, indent=2)
+    shutil.make_archive(out_root, "zip", out_root)
+    project_work.log_artifact(name=f"confronto_sorgenti_{job_name}", source=f"{out_root}.zip", kind="artifact")
+    return "TERMINATO -> confronto sorgenti SAR/OPT"
+
+
+@handler()
+def confronto_sorgenti_gruppi(
+    job_name: str = "confronto_gruppi",
+    dataset_standard: str = "Floods_Standard_crop_norm",
+    dataset_anomalies: str = "Floods_Anomalies_v3_crop_norm",
+    gruppo: str = "evento",                                  # "evento" (EMSR) oppure "tile" (MGRS)
+    n_per_gruppo: int = 20,                                  # serie massime per lato e per gruppo
+    min_per_gruppo: int = 5,                                 # serie minime per lato per usare il gruppo
+    istanti: str = "0",                                      # 0 = un mese prima: il controllo pulito
+    n_images: int = 4,
+    nomi_sar: str = "VV,VH",
+    nomi_opt: str = "B2,B3,B4,B5,B6,B7,B8,B8A,B11,B12",
+    seed: int = 0,
+):
+    ist = [int(s) for s in istanti.split(",")]
+    MOD = {"SAR": nomi_sar.split(","), "OPT": nomi_opt.split(",")}
+    if not gruppo in ("evento", "tile"):
+        raise Exception("gruppo deve essere 'evento' o 'tile'")
+    if not all(0 <= t < n_images for t in ist):
+        raise Exception(f"istanti {ist} fuori da 0..{n_images - 1}")
+
+    project_data = dh.get_project("datasets")
+    project_work = dh.get_project("floods")
+    normal_path = project_data.get_artifact(dataset_standard).download(f"/data/{dataset_standard}")
+    anom_path = project_data.get_artifact(dataset_anomalies).download(f"/data/{dataset_anomalies}")
+
+    def indice(radice, mod):
+        idx = {}
+        for part_path in sorted(glob(os.path.join(radice, mod, "part*.zip"))):
+            with zipfile.ZipFile(part_path, "r") as z:
+                for n in z.namelist():
+                    if n.endswith(".npy"):
+                        idx[n[:-4]] = part_path
+        if not idx:
+            raise Exception(f"nessun .npy {mod} trovato in {radice}")
+        return idx
+
+    def leggi(part_path, ID, n_ch):
+        with zipfile.ZipFile(part_path, "r") as z:
+            arr = np.load(io.BytesIO(z.read(f"{ID}.npy"))).astype(np.float32)
+        a_t = [i for i, s in enumerate(arr.shape) if s == n_images]
+        a_c = [i for i, s in enumerate(arr.shape) if s == n_ch]
+        if not (arr.ndim == 4 and len(a_t) == 1 and len(a_c) == 1):
+            raise Exception(f"{ID}: forma non riconosciuta {arr.shape}")
+        spaziali = [i for i in range(4) if i not in (a_t[0], a_c[0])]
+        return np.transpose(arr, (a_t[0], a_c[0], *spaziali))
+
+    def chiave(ID):
+        parti = ID.split("_")
+        return parti[0] if gruppo == "evento" else parti[2]          # EMSR258_2_34TCL_x..._y... -> EMSR258 / 34TCL
+
+    # ID con entrambe le modalità, per dataset
+    IDX = {mod: (indice(normal_path, mod), indice(anom_path, mod)) for mod in MOD}
+    ids_N = sorted(set.intersection(*(set(i[0]) for i in IDX.values())))
+    ids_A = sorted(set.intersection(*(set(i[1]) for i in IDX.values())))
+    print(f"OK -> normali {len(ids_N)} | anomale {len(ids_A)} (con SAR e OPT)", flush=True)
+
+    gN, gA = {}, {}
+    for ID in ids_N: gN.setdefault(chiave(ID), []).append(ID)
+    for ID in ids_A: gA.setdefault(chiave(ID), []).append(ID)
+    gruppi = sorted(g for g in set(gN) & set(gA) if len(gN[g]) >= min_per_gruppo and len(gA[g]) >= min_per_gruppo)
+    print(f"OK -> {gruppo}: normali {len(gN)} | anomale {len(gA)} | in comune utilizzabili {len(gruppi)}", "\n", flush=True)
+    if len(gruppi) < 3:
+        raise Exception("meno di 3 gruppi utilizzabili: abbassa min_per_gruppo o cambia gruppo")
+
+    # statistiche per serie (non abbinate), solo per i gruppi in comune
+    random.seed(seed)
+    righe = []
+    for g in gruppi:
+        for ds, lista, radice_idx in (("N", gN[g], 0), ("A", gA[g], 1)):
+            for ID in random.sample(lista, min(n_per_gruppo, len(lista))):
+                for mod, nomi in MOD.items():
+                    x = leggi(IDX[mod][radice_idx][ID], ID, len(nomi))
+                    for t in ist:
+                        for c, nome in enumerate(nomi):
+                            v = x[t, c][np.isfinite(x[t, c])]
+                            if not v.size:
+                                continue
+                            p10, p50, p90 = np.percentile(v, [10, 50, 90])
+                            righe.append({"gruppo": g, "dataset": ds, "ID": ID, "mod": mod, "istante": t, "canale": nome,
+                                          "mediana": p50, "contrasto": p90 - p10, "std": v.std()})
+        print(f"  {g}: {min(n_per_gruppo, len(gN[g]))} normali, {min(n_per_gruppo, len(gA[g]))} anomale", flush=True)
+    df = pd.DataFrame(righe)
+
+    # differenza per gruppo: media anomale - media normali, in unità della std tra serie normali del gruppo
+    chiavi = ["mod", "istante", "canale", "gruppo"]
+    medie = df.groupby(chiavi + ["dataset"])[["mediana", "contrasto", "std"]].mean().unstack("dataset")
+    sd_N = df[df.dataset == "N"].groupby(chiavi)[["mediana", "contrasto"]].std()
+    per_gruppo = pd.DataFrame({
+        "d_mediana": (medie[("mediana", "A")] - medie[("mediana", "N")]) / sd_N["mediana"],
+        "d_contrasto": (medie[("contrasto", "A")] - medie[("contrasto", "N")]) / sd_N["contrasto"],
+        "rapporto_std": medie[("std", "A")] / medie[("std", "N")],
+    })
+
+    # riepilogo sui gruppi: un gruppo = un voto
+    def riassumi(s):
+        s = s.dropna()
+        se = s.std(ddof=1) / np.sqrt(len(s))
+        return pd.Series({"gruppi": len(s), "mediana_gruppi": s.median(), "media": s.mean(),
+                          "ic95_basso": s.mean() - 1.96 * se, "ic95_alto": s.mean() + 1.96 * se,
+                          "coerenza_segno": float((np.sign(s) == np.sign(s.median())).mean())})
+    rie = per_gruppo.groupby(["mod", "istante", "canale"]).agg(
+        {c: riassumi for c in per_gruppo.columns}).stack(0) if False else pd.concat(
+        {c: per_gruppo[c].groupby(["mod", "istante", "canale"]).apply(riassumi).unstack() for c in per_gruppo.columns},
+        names=["misura"])
+
+    pd.set_option("display.width", 220)
+    print("===== RIEPILOGO SUI GRUPPI =====\n", rie.round(3).to_string(), flush=True)
+
+    out_root = f"/data/confronto_gruppi_{job_name}"
+    shutil.rmtree(out_root, ignore_errors=True)
+    os.makedirs(out_root)
+    df.to_csv(os.path.join(out_root, "per_serie.csv"), index=False)
+    per_gruppo.to_csv(os.path.join(out_root, "per_gruppo.csv"))
+    rie.to_csv(os.path.join(out_root, "riepilogo.csv"))
+    with open(os.path.join(out_root, "parametri.json"), "w") as f:
+        json.dump({"job_name": job_name, "gruppo": gruppo, "gruppi": gruppi, "istanti": ist,
+                   "n_per_gruppo": n_per_gruppo, "seed": seed}, f, indent=2)
+    shutil.make_archive(out_root, "zip", out_root)
+    project_work.log_artifact(name=f"confronto_gruppi_{job_name}", source=f"{out_root}.zip", kind="artifact")
+    return "TERMINATO -> confronto per gruppo"
+
+
+@handler()
+def verifica_csv_anomalie(
+    dataset_anomalies: str = "Floods_Anomalies_v3_crop_norm",
+    csv_artifact: str = "anomaly_ds_v2_bilanciato_cap80",    # nome dell'artifact del csv su DigitalHub
+    n_maschere: int = 200,                                    # serie su cui ricalcolare la % allagata
+    seed: int = 0,
+):
+    project_data = dh.get_project("datasets")
+
+    # ---------- csv ----------
+    p = project_data.get_artifact(csv_artifact).download(f"/data/{csv_artifact}.csv", overwrite=True)
+    df = pd.read_csv(p)
+    if not "Nome_Serie" in df.columns:
+        raise Exception(f"colonna Nome_Serie assente, colonne: {list(df.columns)}")
+    if not df["Nome_Serie"].is_unique:
+        raise Exception(f"{df['Nome_Serie'].duplicated().sum()} Nome_Serie duplicati nel csv")
+    ids_csv = set(df["Nome_Serie"].astype(str))
+    print(f"csv: {len(ids_csv)} serie", flush=True)
+
+    # ---------- dataset: ID per cartella ----------
+    anom_path = project_data.get_artifact(dataset_anomalies).download(f"/data/{dataset_anomalies}")
+    ids_ds, zip_mask = {}, {}
+    for cartella in ("SAR", "OPT", "MASK"):
+        ids = set()
+        for part_path in sorted(glob(os.path.join(anom_path, cartella, "part*.zip"))):
+            with zipfile.ZipFile(part_path, "r") as z:
+                for n in z.namelist():
+                    if n.endswith(".npy"):
+                        ids.add(n[:-4])
+                        if cartella == "MASK":
+                            zip_mask[n[:-4]] = part_path
+        ids_ds[cartella] = ids
+        print(f"{cartella}: {len(ids)} serie", flush=True)
+
+    # ---------- confronto ID ----------
+    righe = []
+    for cartella, ids in ids_ds.items():
+        solo_csv, solo_ds = sorted(ids_csv - ids), sorted(ids - ids_csv)
+        righe.append({"cartella": cartella, "in comune": len(ids_csv & ids),
+                      "solo nel csv": len(solo_csv), "solo nel dataset": len(solo_ds),
+                      "esempi solo csv": solo_csv[:3], "esempi solo dataset": solo_ds[:3]})
+    print(pd.DataFrame(righe).set_index("cartella").to_string(), "\n", flush=True)
+
+    # ---------- % allagata: csv contro maschere del dataset ----------
+    if "flood_mask" in df.columns:
+        comuni = sorted(ids_csv & set(zip_mask))
+        random.seed(seed)
+        campione = random.sample(comuni, min(n_maschere, len(comuni)))
+        atteso = df.set_index("Nome_Serie")["flood_mask"]
+        diff = []
+        for ID in campione:
+            with zipfile.ZipFile(zip_mask[ID], "r") as z:
+                mask = np.load(io.BytesIO(z.read(f"{ID}.npy")))
+            diff.append(int((mask == 2).sum()) - int(atteso[ID]))
+        diff = np.array(diff)
+        print(f"flood_mask (pixel classe 2): {len(diff)} serie controllate | uguali {int((diff == 0).sum())} "
+              f"| differenza max {int(np.abs(diff).max())} pixel", flush=True)
+
+    tutto_ok = all(r["solo nel csv"] == 0 and r["solo nel dataset"] == 0 for r in righe)
+    print("ESITO:", "il csv corrisponde al dataset" if tutto_ok else "il csv NON corrisponde al dataset", flush=True)
+    return "TERMINATO -> verifica csv"
+
