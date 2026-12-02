@@ -1,0 +1,43 @@
+{
+  "versione": "net_v5",
+  "punto": "encoder_fine",
+  "job": "punteggi_knn_v5_encoder_fine",
+  "seed": 0,
+  "migliori": {
+    "OPT": {
+      "chiave": "encoder_fine__g1__OPT__std__knn__k1",
+      "job": "punteggi_knn_v5_encoder_fine_g1",
+      "score": "g1 std knn k1",
+      "AUROC A": 0.8682,
+      "AUROC B": 0.8715
+    },
+    "SAR": {
+      "chiave": "encoder_fine__g2__SAR__std__knn_rel__k10",
+      "job": "punteggi_knn_v5_encoder_fine_g2",
+      "score": "g2 std knn_rel k10",
+      "AUROC A": 0.8384,
+      "AUROC B": 0.858
+    },
+    "OPT+SAR": {
+      "chiave": "encoder_fine__g1__OPT+SAR__lw_blocchi__knn_rel__k10",
+      "job": "punteggi_knn_v5_encoder_fine_g1",
+      "score": "g1 lw_blocchi knn_rel k10",
+      "AUROC A": 0.9225,
+      "AUROC B": 0.9221
+    },
+    "late OPT+SAR": {
+      "chiave": "late|encoder_fine__g16__OPT__std__knn__k1|encoder_fine__g8__SAR__lw__knn__k10|w0.50",
+      "score": "std knn k1 \u00d70.50 + lw knn k10 \u00d70.50",
+      "job": "punteggi_knn_v5_encoder_fine",
+      "AUROC A": 0.85,
+      "AUROC B": 0.8722
+    }
+  },
+  "late": {
+    "OPT": "encoder_fine__g16__OPT__std__knn__k1",
+    "SAR": "encoder_fine__g8__SAR__lw__knn__k10",
+    "w_ottico": 0.5,
+    "job": "punteggi_knn_v5_encoder_fine",
+    "percentile_su": "thr riferimento (IDX_RIF)"
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "versione": "net_v5_ms_centerMob_ep30",
+  "punto": "pre_proj_ms",
+  "job": "punteggi_knn_v5_mob_pre_proj_ms",
+  "seed": 0,
+  "migliori": {
+    "pre_proj_ms OPT": {
+      "chiave": "pre_proj_ms__g4__OPT__std__knn__k10",
+      "score": "std knn k10",
+      "AUROC A": 0.6803,
+      "AUROC B": 0.6932
+    },
+    "pre_proj_ms SAR": {
+      "chiave": "pre_proj_ms__g4__SAR__cos__centro__-",
+      "score": "cos centro ",
+      "AUROC A": 0.7279,
+      "AUROC B": 0.7308
+    },
+    "pre_proj_ms OPT+SAR": {
+      "chiave": "pre_proj_ms__g4__OPT+SAR__std__knn__k10",
+      "score": "std knn k10",
+      "AUROC A": 0.7364,
+      "AUROC B": 0.7382
+    },
+    "pre_proj_ms late": {
+      "chiave": "late|pre_proj_ms__g4__OPT__std__knn__k10|pre_proj_ms__g4__SAR__cos__centro__-|w0.40",
+      "score": "std knn k10 \u00d70.40 + cos centro  \u00d70.60",
+      "AUROC A": 0.7722,
+      "AUROC B": 0.775
+    }
+  },
+  "late": {
+    "OPT": "pre_proj_ms__g4__OPT__std__knn__k10",
+    "SAR": "pre_proj_ms__g4__SAR__cos__centro__-",
+    "w_ottico": 0.4,
+    "percentile_su": "thr riferimento (IDX_RIF)"
+  }
+}

@@ -3421,7 +3421,8 @@ def estrai_vettori(
     do_proj_raw: bool = False,                      # dopo il proiettore, prima della normalizzazione
     do_post_proj: bool = False,                     # dopo la normalizzazione (come contrastive_loss)
 
-    pool_fine: int = 8,                             # griglia del pooling dei punti *_fine (solo estrazione)
+    pool_fine: int = 8,    
+    pool_fine_pre: int = 8,                         # griglia del pooling dei punti *_fine (solo estrazione)
     fit_on_train: bool = True,                      # True: serie di fit = tutte le serie di train di moco
     max_fit_series: int = 0,                        # 0 = tutte; altrimenti campione casuale
     weights_version: str = "",
@@ -3548,19 +3549,20 @@ def estrai_vettori(
     num_fit_series = len(anom_ids)
     n_anom_tot = len(anom_ids)
 
-    if min_flood_area > 0:
-        try:
-            flood_area = {}
-            for part_path in sorted(glob(os.path.join(anom_path, "MASK", "part*.zip"))):
-                with zipfile.ZipFile(part_path, 'r') as z:
-                    for name in z.namelist():
-                        if name.endswith('.npy') and name[:-4] in anom_ids:
-                            mask = np.load(io.BytesIO(z.read(name)))
-                            flood_area[name[:-4]] = 100.0 * float((mask == 2).sum()) / mask.size
-            anom_ids = {ID for ID in anom_ids if flood_area.get(ID, 0.0) >= min_flood_area}
-            print(f"OK -> flood >= {min_flood_area:g}%: {len(anom_ids)} serie su {n_anom_tot}", flush=True)
-        except Exception as e:
-            print(f"EXC -> flood: {e}", flush=True)
+
+    flood_area = {}
+    for part_path in sorted(glob(os.path.join(anom_path, "MASK", "part*.zip"))):
+        with zipfile.ZipFile(part_path, 'r') as z:
+            for name in z.namelist():
+                if name.endswith('.npy') and name[:-4] in anom_ids:
+                    mask = np.load(io.BytesIO(z.read(name)))
+                    flood_area[name[:-4]] = 100.0 * float((mask == 2).sum()) / mask.size
+    mancanti = [ID for ID in anom_ids if ID not in flood_area]
+    if mancanti:
+        raise Exception(f"{len(mancanti)} serie anomale senza maschera, es. {sorted(mancanti)[:3]}")
+    anom_ids = {ID for ID in anom_ids if flood_area[ID] >= min_flood_area}
+    print(f"OK -> flood >= {min_flood_area:g}%: {len(anom_ids)} serie su {n_anom_tot}", flush=True)
+
 
     anom_ids = sorted(anom_ids)
     print(f"OK -> {len(anom_ids)} serie anomale", "\n", flush=True)
@@ -3652,8 +3654,8 @@ def estrai_vettori(
                 fq["pre_proj"], fk["pre_proj"] = hq, hk
 
                 if do_pre_proj_fine:
-                    fq["pre_proj_fine"] = nn.functional.adaptive_avg_pool2d(cq, pool_fine).flatten(1)
-                    fk["pre_proj_fine"] = nn.functional.adaptive_avg_pool2d(ck, pool_fine).flatten(1)
+                    fq["pre_proj_fine"] = nn.functional.adaptive_avg_pool2d(cq, pool_fine_pre).flatten(1)
+                    fk["pre_proj_fine"] = nn.functional.adaptive_avg_pool2d(ck, pool_fine_pre).flatten(1)
 
                 if do_pre_proj_ms:
                     fq["pre_proj_ms"] = model.mean_shift(nn.functional.normalize(hq.float(), dim=1), model.center_q)
@@ -3699,6 +3701,12 @@ def estrai_vettori(
     shutil.rmtree(out_root, ignore_errors=True)
     os.makedirs(out_root)
 
+    extra = {}                                              # centri della mean-shift, se il modello li ha
+    if moco_ms or moco_ms_pre:
+        extra["center_q"] = model.center_q.detach().float().cpu().numpy()
+        extra["center_k"] = model.center_k.detach().float().cpu().numpy()
+    anom_flood = np.array([flood_area[ID] for ID in anom_ids], dtype=np.float32)
+
     for punto in punti:
         out_dir = os.path.join(out_root, punto)
         os.makedirs(out_dir)
@@ -3710,6 +3718,8 @@ def estrai_vettori(
             thr_ids=np.array(normal_thr_ids), thr_q=q_thr, thr_k=k_thr,
             normal_ids=np.array(normal_test_ids), normal_q=q_normal, normal_k=k_normal,
             anom_ids=np.array(anom_ids), anom_q=q_anom, anom_k=k_anom,
+            anom_flood=anom_flood,
+            **extra,
         )
         # file minimo richiesto da ad_ocsvm6 quando si usa questo job come old_vectors
         with open(os.path.join(out_dir, "anomaly_results.json"), "w") as f:
@@ -4696,3 +4706,371 @@ def analisi_spettrale(
     project_work.log_artifact(name=f"spettrale_{job_name}", source=f"{out_root}.zip", kind="artifact")
     shutil.rmtree(out_root, ignore_errors=True); os.remove(f"{out_root}.zip")
     return f"TERMINATO -> spettrale_{job_name}"
+
+
+@handler()
+def estrai_vettori_2(
+    job_name: str = "nome_job",
+    dataset_standard: str = "Standard",
+    dataset_anomalies: str = "test",
+    moco_version: str = "check_v1",
+    simple_proj: bool = False,
+    hidden_channels_dim: int = 64,
+    pool_grid: int = 1,
+    moco_dim: int = 128,
+    moco_k: int = 4096,
+    moco_m: float = 0.999,
+    moco_t: float = 0.07,
+    patch_size: int = 256,
+    n_images1: int = 4, n_channels1: int = 2,       # sar
+    n_images2: int = 4, n_channels2: int = 10,      # ottico
+    batch_size: int = 32,
+    workers: int = 0,
+    min_flood_area: float = 10.0,
+    n_series_thr: int = 500,                        # usato solo con fit_on_train=False
+    moco_attn: bool = False,
+    moco_bot: bool = False,
+    moco_ms: bool = False,
+    moco_ms_pre: bool = False,
+    moco_dense: bool = False,
+
+    do_encoder: bool = True,                        # latente autoencoder + pooling di moco
+    do_encoder_fine: bool = False,                  # latente autoencoder + pooling pool_fine
+    do_pre_proj: bool = True,                       # dopo conv + pooling, prima del proiettore
+    do_pre_proj_fine: bool = False,                 # dopo conv + pooling pool_fine
+    do_pre_proj_ms: bool = False,                   # pre_proj normalizzato e spostato rispetto al centro (solo ms_pre)
+    do_dense: bool = False,                         # ramo denso normalizzato per cella + pooling di moco (solo dense)
+    do_proj_raw: bool = False,                      # dopo il proiettore, prima della normalizzazione
+    do_post_proj: bool = False,                     # dopo la normalizzazione (come contrastive_loss)
+
+    pool_fine: int = 8,                             # griglia di encoder_fine (solo estrazione)
+    pool_fine_pre: int = 8,                         # griglia di pre_proj_fine (solo estrazione)
+    fit_on_train: bool = True,                      # True: serie di fit = tutte le serie di train di moco
+    max_fit_series: int = 0,                        # 0 = tutte; altrimenti campione casuale
+    weights_version: str = "",
+    weights_artifact: str = "",
+):
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print('Using device:', device, "\n", flush=True)
+
+    punti = [p for p, do in (("encoder", do_encoder), ("encoder_fine", do_encoder_fine),
+                             ("pre_proj", do_pre_proj), ("pre_proj_fine", do_pre_proj_fine),
+                             ("pre_proj_ms", do_pre_proj_ms), ("dense", do_dense),
+                             ("proj_raw", do_proj_raw), ("post_proj", do_post_proj)) if do]
+    if not punti:
+        raise ValueError("nessun punto selezionato: attiva almeno un do_*")
+    if do_pre_proj_ms and not moco_ms_pre:
+        raise ValueError("do_pre_proj_ms richiede moco_ms_pre=True")
+    if do_dense and not moco_dense:
+        raise ValueError("do_dense richiede moco_dense=True")
+    if sum([moco_attn, moco_bot, moco_ms, moco_ms_pre, moco_dense]) > 1:
+        raise ValueError("indica al massimo uno tra moco_attn, moco_bot, moco_ms, moco_ms_pre, moco_dense")
+    if do_encoder_fine and pool_fine < 1:
+        raise ValueError("pool_fine deve essere >= 1")
+    if do_pre_proj_fine and pool_fine_pre < 1:
+        raise ValueError("pool_fine_pre deve essere >= 1")
+    print(f"punti: {', '.join(punti)} | fit_on_train: {fit_on_train} | pool_grid: {pool_grid} | "
+          f"pool_fine: {pool_fine} | pool_fine_pre: {pool_fine_pre}", "\n", flush=True)
+
+    project_work = dh.get_project("floods")
+    project_data = dh.get_project("datasets")
+
+    # ---------- modello: prima dei dataset, così se fallisce il job si ferma subito ----------
+    try:
+        def scarica_pesi(nome_artifact):
+            nome_artifact = weights_artifact or nome_artifact
+            if weights_version:
+                art = dh.get_artifact(nome_artifact, project="floods", entity_id=weights_version)
+            else:
+                art = project_work.get_artifact(nome_artifact)
+            print(f"pesi: {nome_artifact} (versione {weights_version or 'ultima'})", flush=True)
+            return art.download("/data/moco_weights.pth", overwrite=True)
+
+        if moco_attn:
+            encoderSAR = Singlemodal_CAE_attn(input_dim=n_channels1, output_dim=16, n_images=n_images1, n_head=8, d_k=8, ltae=True, spac_net=False).to(device)
+            encoderOPT = Singlemodal_CAE_attn(input_dim=n_channels2, output_dim=16, n_images=n_images2, n_head=8, d_k=8, ltae=True, spac_net=False).to(device)
+            model = MoCo2encoders_attn(
+                base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,
+                dim=moco_dim, K=moco_k, m=moco_m, T=moco_t, symmetric=False,
+                hidden_channels_dim=hidden_channels_dim, pool_grid=pool_grid, simple_proj=False,
+            ).to(device)
+            w_path = scarica_pesi(f"moco_attn_weights_{moco_version}")
+
+        else:
+            encoderSAR = Singlemodal_CAE_2d(input_dim=n_channels1, output_dim=16, n_images=n_images1, n_head=8, d_k=8, ltae=False).to(device)
+            encoderOPT = Singlemodal_CAE_2d(input_dim=n_channels2, output_dim=16, n_images=n_images2, n_head=8, d_k=8, ltae=False).to(device)
+
+            if moco_bot:
+                model = MoCo2encoders_Bot(
+                    base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,
+                    dim=moco_dim, K=moco_k, m=moco_m, T=moco_t, symmetric=False, device=device,
+                    hidden_channels_dim=hidden_channels_dim, pool_grid=pool_grid, simple_proj=simple_proj,
+                ).to(device)
+                w_path = scarica_pesi(f"moco_bot_weights_{moco_version}")
+            elif moco_ms:
+                model = MoCo2encoders_ms(
+                    base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,
+                    dim=moco_dim, K=moco_k, m=moco_m, T=moco_t,
+                    hidden_channels_dim=hidden_channels_dim, pool_grid=pool_grid,
+                ).to(device)
+                w_path = scarica_pesi(f"moco_2D_weights_{moco_version}")
+            elif moco_ms_pre:
+                model = MoCo2encoders_ms_pre(
+                    base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,
+                    dim=moco_dim, K=moco_k, m=moco_m, T=moco_t,
+                    hidden_channels_dim=hidden_channels_dim, pool_grid=pool_grid,
+                ).to(device)
+                w_path = scarica_pesi(f"moco_2D_weights_{moco_version}")
+            elif moco_dense:
+                # usa gli stessi argomenti del costruttore con cui è stata allenata quella versione
+                model = MoCo2encoders_dense(
+                    base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,
+                    dim=moco_dim, K=moco_k, m=moco_m, T=moco_t,
+                    hidden_channels_dim=hidden_channels_dim, pool_grid=pool_grid,
+                ).to(device)
+                w_path = scarica_pesi(f"moco_2D_weights_{moco_version}")
+            else:
+                model = MoCo2encoders_2d(
+                    base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,
+                    dim=moco_dim, K=moco_k, m=moco_m, T=moco_t, symmetric=False, device=device,
+                    hidden_channels_dim=hidden_channels_dim, simple_proj=simple_proj, pool_grid=pool_grid,
+                ).to(device)
+                w_path = scarica_pesi(f"moco_2D_weights_{moco_version}")
+
+        print(f"classe: {type(model).__name__}", flush=True)
+
+        checkpoint = torch.load(w_path, map_location=device)
+        state_dict = checkpoint['model'] if isinstance(checkpoint, dict) and 'model' in checkpoint else checkpoint
+        mancanti, inattesi = model.load_state_dict(state_dict, strict=False)
+        if mancanti or inattesi:
+            print(f"chiavi mancanti nel checkpoint: {mancanti}", flush=True)
+            print(f"chiavi inattese nel checkpoint: {inattesi}", flush=True)
+            raise ValueError(f"il checkpoint di {moco_version} non corrisponde alla classe {type(model).__name__}")
+
+        if moco_ms or moco_ms_pre:
+            print(f"centri: |c_q| {model.center_q.norm():.3f} | |c_k| {model.center_k.norm():.3f}", flush=True)
+            if model.center_q.norm() == 0 or model.center_k.norm() == 0:
+                raise ValueError("centri a zero nel checkpoint: il modello non è stato allenato con la mean-shift")
+
+        model.eval()
+        usa_conv = not getattr(model, "simple_proj", False)
+        print("OK -> modello MoCo caricato", "\n", flush=True)
+
+    except Exception as e:
+        print(f"EXC -> caricamento modello MoCo: {e}", flush=True)
+        raise
+
+    # ---------- serie anomale ----------
+    print(f"Lettura serie anomale: {dataset_anomalies}", flush=True)
+    anom_path = project_data.get_artifact(f"{dataset_anomalies}").download(f"/data/{dataset_anomalies}")
+    ids_per_sensor_anom = {}
+    for sensor in ("SAR", "OPT"):
+        ids = set()
+        for part_path in sorted(glob(os.path.join(anom_path, sensor, "part*.zip"))):
+            with zipfile.ZipFile(part_path, 'r') as z:
+                ids.update(n[:-4] for n in z.namelist() if n.endswith('.npy'))
+        ids_per_sensor_anom[sensor] = ids
+
+    anom_ids = ids_per_sensor_anom["SAR"] & ids_per_sensor_anom["OPT"]
+    num_fit_series = len(anom_ids)
+    n_anom_tot = len(anom_ids)
+
+
+    flood_area = {}
+    for part_path in sorted(glob(os.path.join(anom_path, "MASK", "part*.zip"))):
+        with zipfile.ZipFile(part_path, 'r') as z:
+            for name in z.namelist():
+                if name.endswith('.npy') and name[:-4] in anom_ids:
+                    mask = np.load(io.BytesIO(z.read(name)))
+                    flood_area[name[:-4]] = 100.0 * float((mask == 2).sum()) / mask.size
+    mancanti = [ID for ID in anom_ids if ID not in flood_area]
+    if mancanti:
+        raise Exception(f"{len(mancanti)} serie anomale senza maschera, es. {sorted(mancanti)[:3]}")
+    anom_ids = {ID for ID in anom_ids if flood_area[ID] >= min_flood_area}
+    print(f"OK -> flood >= {min_flood_area:g}%: {len(anom_ids)} serie su {n_anom_tot}", flush=True)
+
+
+    anom_ids = sorted(anom_ids)
+    print(f"OK -> {len(anom_ids)} serie anomale", "\n", flush=True)
+
+    # ---------- serie normali: stesse liste e stessi split di ad_ocsvm6 ----------
+    print(f"Lettura serie normali: Floods_{dataset_standard}_crop_norm", flush=True)
+    normal_path = project_data.get_artifact(f"Floods_{dataset_standard}_crop_norm").download(f"/data/Floods_{dataset_standard}_crop_norm")
+
+    prefisso = "moco_attn" if moco_attn else ("moco_bot" if moco_bot else "moco_2D")
+    p = project_work.get_artifact(f"{prefisso}_testIdsList_{moco_version}").download("/data/det_test_ids.json", overwrite=True)
+    with open(p, 'r') as f:
+        test_ids = json.load(f)
+    print(f"OK -> liste normali caricate: {len(test_ids)} test", flush=True)
+    num_fit_series = len(test_ids) - num_fit_series
+
+    random.seed(0)
+    shuffled_test_ids = random.sample(test_ids, len(test_ids))
+
+    ids_per_sensor_normal = {}
+    for sensor in ("SAR", "OPT"):
+        ids = set()
+        for part_path in sorted(glob(os.path.join(normal_path, sensor, "part*.zip"))):
+            with zipfile.ZipFile(part_path, 'r') as z:
+                ids.update(n[:-4] for n in z.namelist() if n.endswith('.npy'))
+        ids_per_sensor_normal[sensor] = ids
+    normal_ids = ids_per_sensor_normal["SAR"] & ids_per_sensor_normal["OPT"]
+
+    shuffled_test_ids = [ID for ID in shuffled_test_ids if ID in normal_ids]
+    normal_test_ids = shuffled_test_ids[num_fit_series:(num_fit_series + len(anom_ids))]
+
+    if fit_on_train:
+        p_train = project_work.get_artifact(f"{prefisso}_trainIdsList_{moco_version}").download("/data/det_train_ids.json", overwrite=True)
+        with open(p_train, 'r') as f:
+            train_ids = json.load(f)
+        normal_fit_ids = [ID for ID in train_ids if ID in normal_ids]
+        if max_fit_series > 0 and len(normal_fit_ids) > max_fit_series:
+            random.seed(1)
+            normal_fit_ids = random.sample(normal_fit_ids, max_fit_series)
+        test_set = set(normal_test_ids)
+        normal_thr_ids = [ID for ID in shuffled_test_ids if ID not in test_set]
+    else:
+        normal_fit_ids = shuffled_test_ids[:num_fit_series - n_series_thr]
+        normal_thr_ids = shuffled_test_ids[num_fit_series - n_series_thr:num_fit_series]
+
+    if not len(normal_test_ids) == len(anom_ids):
+        raise Exception(f"normali di test {len(normal_test_ids)} != anomale {len(anom_ids)}: lista di test troppo corta")
+    if set(normal_fit_ids) & set(normal_thr_ids):
+        raise Exception("serie in comune tra fit e soglia")
+    if set(normal_fit_ids) & set(normal_test_ids):
+        raise Exception("serie in comune tra fit e test")
+    if set(normal_thr_ids) & set(normal_test_ids):
+        raise Exception("serie in comune tra soglia e test")
+    print(f"OK -> {len(normal_fit_ids)} serie fit, {len(normal_thr_ids)} serie thr, {len(normal_test_ids)} serie test normali",
+          "\n", flush=True)
+
+    # ---------- estrazione ----------
+    sar_dir, opt_dir = "/data/cache_SAR", "/data/cache_OPT"
+
+    def riempi_cache(src_path, ids):
+        for d in (sar_dir, opt_dir):
+            shutil.rmtree(d, ignore_errors=True)
+            os.makedirs(d, exist_ok=True)
+        wanted = {f"{ID}.npy" for ID in ids}
+        print(f"Estrazione {len(wanted)} serie", flush=True)
+        for modality, cache_dir in (("SAR", sar_dir), ("OPT", opt_dir)):
+            for part_path in sorted(glob(os.path.join(src_path, modality, "part*.zip"))):
+                with zipfile.ZipFile(part_path, 'r') as z:
+                    for name in z.namelist():
+                        if name in wanted:
+                            z.extract(name, cache_dir)
+
+    def embed(ids):
+        dataset = MoCo2encodersLoader(
+            listIDs=ids, sar_map={}, opt_map={}, transform=None, patch_size=patch_size,
+            n_images1=n_images1, n_channels1=n_channels1, n_images2=n_images2, n_channels2=n_channels2,
+        )
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=workers)
+
+        out = {punto: ([], []) for punto in punti}
+        with torch.no_grad(), torch.cuda.amp.autocast():
+            for im_q, im_k in tqdm(loader, mininterval=30.0):   # im_q = OPT, im_k = SAR
+                im_q, im_k = im_q.to(device), im_k.to(device)
+
+                zq, zk = model.encoder_q(im_q), model.encoder_k(im_k)
+                fq = {"encoder": model.pool_q(zq).flatten(1)}
+                fk = {"encoder": model.pool_k(zk).flatten(1)}
+
+                if do_encoder_fine:
+                    fq["encoder_fine"] = nn.functional.adaptive_avg_pool2d(zq, pool_fine).flatten(1)
+                    fk["encoder_fine"] = nn.functional.adaptive_avg_pool2d(zk, pool_fine).flatten(1)
+
+                cq, ck = (model.conv_q(zq), model.conv_k(zk)) if usa_conv else (zq, zk)
+                hq, hk = model.pool_q(cq).flatten(1), model.pool_k(ck).flatten(1)
+                fq["pre_proj"], fk["pre_proj"] = hq, hk
+
+                if do_pre_proj_fine:
+                    fq["pre_proj_fine"] = nn.functional.adaptive_avg_pool2d(cq, pool_fine_pre).flatten(1)
+                    fk["pre_proj_fine"] = nn.functional.adaptive_avg_pool2d(ck, pool_fine_pre).flatten(1)
+
+                if do_pre_proj_ms:
+                    fq["pre_proj_ms"] = model.mean_shift(nn.functional.normalize(hq.float(), dim=1), model.center_q)
+                    fk["pre_proj_ms"] = model.mean_shift(nn.functional.normalize(hk.float(), dim=1), model.center_k)
+
+                if do_dense:
+                    dq = nn.functional.normalize(model.dense_q(cq).float(), dim=1)
+                    dk = nn.functional.normalize(model.dense_k(ck).float(), dim=1)
+                    fq["dense"], fk["dense"] = model.pool_q(dq).flatten(1), model.pool_k(dk).flatten(1)
+
+                if do_proj_raw or do_post_proj:                     # il proiettore solo se serve
+                    pq, pk = model.proj_q(hq), model.proj_k(hk)
+                    fq["proj_raw"], fk["proj_raw"] = pq, pk
+                    if moco_ms:
+                        fq["post_proj"] = model.mean_shift(nn.functional.normalize(pq, dim=1), model.center_q)
+                        fk["post_proj"] = model.mean_shift(nn.functional.normalize(pk, dim=1), model.center_k)
+                    else:
+                        fq["post_proj"] = nn.functional.normalize(pq, dim=1)
+                        fk["post_proj"] = nn.functional.normalize(pk, dim=1)
+
+                for punto in punti:
+                    out[punto][0].append(fq[punto].float().flatten(1).cpu())
+                    out[punto][1].append(fk[punto].float().flatten(1).cpu())
+        return {punto: (torch.cat(q).numpy(), torch.cat(k).numpy()) for punto, (q, k) in out.items()}
+
+    E = {punto: {} for punto in punti}
+    gruppi = (("fit", normal_path, normal_fit_ids), ("thr", normal_path, normal_thr_ids),
+              ("normal", normal_path, normal_test_ids), ("anom", anom_path, anom_ids))
+
+    riempi_cache(normal_path, set(normal_fit_ids) | set(normal_thr_ids) | set(normal_test_ids))
+    for gruppo, src_path, ids in gruppi:
+        if gruppo == "anom":
+            riempi_cache(anom_path, anom_ids)
+        print(f"Embedding: {gruppo} ({len(ids)} serie)", flush=True)
+        emb = embed(ids)
+        for punto in punti:
+            E[punto][gruppo] = emb[punto]
+        dims = " | ".join(f"{punto} {q.shape[1]}+{k.shape[1]}" for punto, (q, k) in emb.items())
+        print(f"OK -> {gruppo}: {dims}", "\n", flush=True)
+
+    # ---------- salvataggio: stessa struttura di ad_ocsvm6, leggibile da ad_knn e come old_vectors ----------
+    out_root = f"/data/anomaly_results_vec_emb_{job_name}"
+    shutil.rmtree(out_root, ignore_errors=True)
+    os.makedirs(out_root)
+
+    extra = {}                                              # centri della mean-shift, se il modello li ha
+    if moco_ms or moco_ms_pre:
+        extra["center_q"] = model.center_q.detach().float().cpu().numpy()
+        extra["center_k"] = model.center_k.detach().float().cpu().numpy()
+    anom_flood = np.array([flood_area[ID] for ID in anom_ids], dtype=np.float32)
+
+    for punto in punti:
+        out_dir = os.path.join(out_root, punto)
+        os.makedirs(out_dir)
+        (q_fit, k_fit), (q_thr, k_thr) = E[punto]["fit"], E[punto]["thr"]
+        (q_normal, k_normal), (q_anom, k_anom) = E[punto]["normal"], E[punto]["anom"]
+        np.savez_compressed(
+            os.path.join(out_dir, "embeddings.npz"),
+            fit_ids=np.array(normal_fit_ids), fit_q=q_fit, fit_k=k_fit,
+            thr_ids=np.array(normal_thr_ids), thr_q=q_thr, thr_k=k_thr,
+            normal_ids=np.array(normal_test_ids), normal_q=q_normal, normal_k=k_normal,
+            anom_ids=np.array(anom_ids), anom_q=q_anom, anom_k=k_anom,
+            anom_flood=anom_flood,
+            **extra,
+        )
+        # file minimo richiesto da ad_ocsvm6 quando si usa questo job come old_vectors
+        with open(os.path.join(out_dir, "anomaly_results.json"), "w") as f:
+            json.dump({"job_name": job_name, "metodo": "solo_embedding", "feature_point": punto,
+                       "moco_version": moco_version, "dataset_anomalies": dataset_anomalies,
+                       "min_flood_area": min_flood_area, "weights_version": weights_version or "ultima",
+                       "pool_grid": pool_grid,
+                       "pool_fine": {"encoder_fine": pool_fine, "pre_proj_fine": pool_fine_pre}.get(punto),
+                       "dim": int(q_fit.shape[1] + k_fit.shape[1])}, f, indent=2)
+
+    with open(os.path.join(out_root, "summary.json"), "w") as f:
+        json.dump({"job_name": job_name, "metodo": "solo_embedding", "moco_version": moco_version,
+                   "dataset_anomalies": dataset_anomalies, "fit_on_train": fit_on_train,
+                   "weights_version": weights_version or "ultima",
+                   "pool_grid": pool_grid, "pool_fine": pool_fine, "pool_fine_pre": pool_fine_pre, "punti": punti,
+                   "centri_salvati": bool(extra),
+                   "n_fit": len(normal_fit_ids), "n_thr": len(normal_thr_ids),
+                   "n_normali": len(normal_test_ids), "n_anomale": len(anom_ids)}, f, indent=2)
+
+    shutil.make_archive(out_root, "zip", out_root)
+    project_work.log_artifact(name=f"anomaly_results_vec_emb_{job_name}", source=f"{out_root}.zip", kind="artifact")
+    print(f"OK -> embedding salvati: anomaly_results_vec_emb_{job_name} | punti: {', '.join(punti)}", flush=True)
+    return "TERMINATO -> estrazione embedding"    

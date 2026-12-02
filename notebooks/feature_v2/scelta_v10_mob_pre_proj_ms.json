@@ -1,0 +1,38 @@
+{
+  "versione": "net_v10_ms_centerMob_ep30",
+  "punto": "pre_proj_ms",
+  "job": "punteggi_knn_v10_mob_pre_proj_ms",
+  "seed": 0,
+  "migliori": {
+    "pre_proj_ms OPT": {
+      "chiave": "pre_proj_ms__g8__OPT__std__knn__k10",
+      "score": "std knn k10",
+      "AUROC A": 0.7033,
+      "AUROC B": 0.7181
+    },
+    "pre_proj_ms SAR": {
+      "chiave": "pre_proj_ms__g8__SAR__std__knn__k1",
+      "score": "std knn k1",
+      "AUROC A": 0.7094,
+      "AUROC B": 0.7249
+    },
+    "pre_proj_ms OPT+SAR": {
+      "chiave": "pre_proj_ms__g8__OPT+SAR__std__knn__k10",
+      "score": "std knn k10",
+      "AUROC A": 0.7246,
+      "AUROC B": 0.7434
+    },
+    "pre_proj_ms late": {
+      "chiave": "late|pre_proj_ms__g8__OPT__std__knn__k10|pre_proj_ms__g8__SAR__std__knn__k1|w0.45",
+      "score": "std knn k10 \u00d70.45 + std knn k1 \u00d70.55",
+      "AUROC A": 0.731,
+      "AUROC B": 0.7476
+    }
+  },
+  "late": {
+    "OPT": "pre_proj_ms__g8__OPT__std__knn__k10",
+    "SAR": "pre_proj_ms__g8__SAR__std__knn__k1",
+    "w_ottico": 0.45,
+    "percentile_su": "thr riferimento (IDX_RIF)"
+  }
+}

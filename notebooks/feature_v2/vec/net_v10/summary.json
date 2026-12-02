@@ -1,0 +1,21 @@
+{
+  "job_name": "net_v10",
+  "metodo": "solo_embedding",
+  "moco_version": "net_v10",
+  "dataset_anomalies": "Floods_Anomalies_v5_crop_norm",
+  "fit_on_train": true,
+  "weights_version": "ultima",
+  "pool_grid": 8,
+  "pool_fine": 16,
+  "pool_fine_pre": 8,
+  "punti": [
+    "encoder_fine",
+    "pre_proj",
+    "pre_proj_fine"
+  ],
+  "centri_salvati": false,
+  "n_fit": 19893,
+  "n_thr": 3185,
+  "n_normali": 1789,
+  "n_anomale": 1789
+}

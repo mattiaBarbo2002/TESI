@@ -1,0 +1,47 @@
+{
+  "versione": "net_v5_ms_centerMob_ep30",
+  "punto": "encoder_fine",
+  "job": "punteggi_knn_v5_mob_encoder_fine",
+  "seed": 0,
+  "migliori": {
+    "OPT": {
+      "chiave": "encoder_fine__g16__OPT__std__knn__k1",
+      "score": "std knn k1",
+      "AUROC A": 0.8142,
+      "AUROC B": 0.8318
+    },
+    "SAR": {
+      "chiave": "encoder_fine__g8__SAR__lw__knn__k10",
+      "score": "lw knn k10",
+      "AUROC A": 0.8087,
+      "AUROC B": 0.8356
+    },
+    "OPT+SAR": {
+      "chiave": "encoder_fine__g16__OPT+SAR__std__knn__k1",
+      "score": "std knn k1",
+      "AUROC A": 0.8498,
+      "AUROC B": 0.8696
+    },
+    "late OPT+SAR": {
+      "chiave": "late|encoder_fine__g16__OPT__std__knn__k1|encoder_fine__g8__SAR__lw__knn__k10|w0.50",
+      "score": "std knn k1 \u00d70.50 + lw knn k10 \u00d70.50",
+      "AUROC A": 0.85,
+      "AUROC B": 0.8722
+    }
+  },
+  "late": {
+    "OPT": "encoder_fine__g16__OPT__std__knn__k1",
+    "SAR": "encoder_fine__g8__SAR__lw__knn__k10",
+    "w_ottico": 0.5,
+    "percentile_su": "thr riferimento (IDX_RIF)"
+  },
+  "scelta": "late OPT+SAR",
+  "soglie": {
+    "FA 5%": 0.882925,
+    "FA 10%": 0.813873,
+    "FA 15%": 0.758004,
+    "FA 20%": 0.715945,
+    "FA 25%": 0.674827,
+    "FA 30%": 0.628688
+  }
+}

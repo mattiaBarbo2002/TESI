@@ -27,7 +27,7 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 class MoCo2encoders(nn.Module):
     """
-    Build a MoCo model with: a query encoder, a key encoder, and a queue
+    Build a MoCo model with: a query encoder, a key encoder, and a queuepre
     https://arxiv.org/abs/1911.05722
     """
 

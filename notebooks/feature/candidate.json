@@ -1,0 +1,59 @@
+{
+  "riferimento": {
+    "modello": "centerFix_v5",
+    "configurazione": "pre_proj:4 SAR locale",
+    "regola": "media",
+    "componenti": [
+      "centerFix_v5|pre_proj:4|SAR|locale"
+    ]
+  },
+  "solo encoder": {
+    "modello": "centerFix_v5",
+    "configurazione": "encoder_fine:16 + encoder_fine:4 early",
+    "regola": "media",
+    "componenti": [
+      "centerFix_v5|encoder_fine:16|OPT+SAR|locale",
+      "centerFix_v5|encoder_fine:4|OPT+SAR|locale"
+    ]
+  },
+  "enc+pre early": {
+    "modello": "centerFix_v5",
+    "configurazione": "encoder_fine:4 + pre_proj_fine:8 early",
+    "regola": "media",
+    "componenti": [
+      "centerFix_v5|encoder_fine:4|OPT+SAR|locale",
+      "centerFix_v5|pre_proj_fine:8|OPT+SAR|locale"
+    ]
+  },
+  "enc+pre late": {
+    "modello": "centerFix_v5",
+    "configurazione": "encoder_fine:4 + pre_proj_fine:8 late",
+    "regola": "media",
+    "componenti": [
+      "centerFix_v5|encoder_fine:4|OPT|locale",
+      "centerFix_v5|encoder_fine:4|SAR|locale",
+      "centerFix_v5|pre_proj_fine:8|OPT|locale",
+      "centerFix_v5|pre_proj_fine:8|SAR|locale"
+    ]
+  },
+  "tutti": {
+    "modello": "centerFix_v5",
+    "configurazione": "tutti i locali OPT+SAR + coerenze",
+    "regola": "media",
+    "componenti": [
+      "centerFix_v5|encoder_fine:16|OPT+SAR|locale",
+      "centerFix_v5|encoder_fine:4|OPT+SAR|locale",
+      "centerFix_v5|encoder_fine:8|OPT+SAR|locale",
+      "centerFix_v5|pre_proj:4|OPT+SAR|locale",
+      "centerFix_v5|pre_proj_fine:8|OPT+SAR|locale",
+      "centerFix_v5|pre_proj:4|OPT+SAR|coerenza",
+      "centerFix_v5|pre_proj_fine:8|OPT+SAR|coerenza"
+    ]
+  },
+  "per scenario": {
+    "tipo": "per_scenario",
+    "se_nel_banco": "solo encoder",
+    "altrimenti": "enc+pre late",
+    "segnale": "standard: LOCALITA_COMUNE; senza_evento: nessuna localit\u00e0 nel banco"
+  }
+}

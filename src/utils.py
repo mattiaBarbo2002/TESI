@@ -2022,3 +2022,383 @@ def verifica_csv_anomalie(
     print("ESITO:", "il csv corrisponde al dataset" if tutto_ok else "il csv NON corrisponde al dataset", flush=True)
     return "TERMINATO -> verifica csv"
 
+
+
+# Costruisce la cache crop_norm delle anomale scaricate da GEE (stessa pipeline delle normali),
+# con la stessa struttura di crop_norm_artifact: SAR/, OPT/, OPT_RGB/, MASK/ in partNN.zip.
+#
+# Riusa SENZA modifiche, dallo stesso file o importate: _write_cache_parts, _center_crop, _pad_to,
+# _percentile_normalize, _true_color_rgb.
+#
+# Input atteso: due artifact separati (caricati uno alla volta dal notebook, per lo spazio del workspace)
+#   gee_sar_artifact -> contiene SAR.zip con {ID}_SAR_t1.zip ... {ID}_SAR_t4.zip (ognuno con un tif, bande VV, VH)
+#   gee_opt_artifact -> contiene OPT.zip con {ID}_OPT_t1.zip ... {ID}_OPT_t4.zip (ognuno con un tif, bande B2..B12)
+# L'output è comunque UN solo artifact con SAR/, OPT/, OPT_RGB/, MASK/ come per gli altri dataset.
+
+import io
+import os
+import re
+import shutil
+import zipfile
+import traceback
+
+import numpy as np
+import rasterio
+from rasterio.io import MemoryFile
+import digitalhub as dh
+
+
+NODATA_GEE = -9999
+
+
+def _indice_istanti(zip_esterno, modalita):
+    """{ID: {istante: nome del zip interno}} leggendo solo i nomi dei file."""
+    pattern = re.compile(r"^(.+)_" + modalita + r"_t([1-4])\.zip$")
+    indice = {}
+    for nome in zip_esterno.namelist():
+        m = pattern.match(os.path.basename(nome))      # funziona anche se nello zip c'è una cartella (es. "SAR/...")
+        if m:
+            indice.setdefault(m.group(1), {})[int(m.group(2))] = nome
+    return indice
+
+
+def _leggi_tif_annidato(zip_esterno, nome_zip_interno):
+    """Legge il tif dentro uno zip a sua volta dentro lo zip esterno, senza scrivere su disco.
+    Ritorna (n_bande, H, W) float32 con NaN al posto del nodata GEE."""
+    with zipfile.ZipFile(io.BytesIO(zip_esterno.read(nome_zip_interno))) as z_in:
+        tif = [n for n in z_in.namelist() if n.endswith(".tif")]
+        if not len(tif) == 1:
+            raise ValueError(f"{nome_zip_interno}: attesi 1 tif, trovati {len(tif)}")
+        with MemoryFile(z_in.read(tif[0])) as mem, mem.open() as src:
+            arr = src.read().astype(np.float32)
+            if src.nodata is not None:
+                arr[arr == src.nodata] = np.nan
+    arr[arr <= NODATA_GEE + 1] = np.nan                         # -9999 dell'unmask GEE
+    return arr
+
+
+def _serie_da_zip(zip_esterno, istanti, n_bande_attese):
+    """Impila i 4 istanti in (n_canali, 4, H, W). Gli istanti possono avere H, W diversi di 1 pixel
+    (export GEE): si riportano tutti alla forma più piccola prima del ritaglio centrato."""
+    if not sorted(istanti) == [1, 2, 3, 4]:
+        raise ValueError(f"istanti presenti {sorted(istanti)}, attesi 1-4")
+    imgs = [_leggi_tif_annidato(zip_esterno, istanti[t]) for t in (1, 2, 3, 4)]
+    for t, im in enumerate(imgs, 1):
+        if not im.shape[0] == n_bande_attese:
+            raise ValueError(f"istante t{t}: {im.shape[0]} bande, attese {n_bande_attese}")
+    h = min(im.shape[1] for im in imgs)
+    w = min(im.shape[2] for im in imgs)
+
+    def _ritaglia(im):                                          # ritaglio centrato a (h, w), stesso criterio di _center_crop
+        y0, x0 = (im.shape[1] - h) // 2, (im.shape[2] - w) // 2
+        return im[:, y0:y0 + h, x0:x0 + w]
+
+    return np.stack([_ritaglia(im) for im in imgs], axis=1)     # (canali, tempo, H, W)
+
+
+def _scarica_zip_unico(project_data, nome_artifact, nome_zip):
+    """Scarica un artifact e restituisce il percorso dello zip `nome_zip` che contiene (cercato anche nelle sottocartelle)."""
+    print(f"Download: {nome_artifact}", flush=True)
+    percorso = project_data.get_artifact(nome_artifact).download(f"/data/{nome_artifact}", overwrite=True)
+    if os.path.isfile(percorso) and os.path.basename(percorso) == nome_zip:
+        return percorso
+    trovati = [os.path.join(r, f) for r, _, fs in os.walk(percorso) for f in fs if f == nome_zip]
+    if not len(trovati) == 1:
+        raise FileNotFoundError(f"in {nome_artifact} attesi 1 file {nome_zip}, trovati {len(trovati)}: {trovati}")
+    return trovati[0]
+
+
+@handler()
+def crop_norm_gee_artifact(
+    gee_sar_artifact: str = "Floods_Anomalies_GEE_raw_SAR",    # artifact con SAR.zip
+    gee_opt_artifact: str = "Floods_Anomalies_GEE_raw_OPT",    # artifact con OPT.zip
+    mask_artifact: str = "Floods_Anomalies_v3_crop_norm",       # cache già esistente da cui copiare MASK/
+    output_name: str = "Floods_Anomalies_GEE_crop_norm",
+    max_part_gb: float = 15.0,
+    max_series: int = 0,                                        # 0 = tutte; N > 0 = solo le prime N (prova veloce)
+    rgb_gain: float = 2.5,
+    rgb_gamma: float = 2.2,
+    include_mask: bool = True,
+    patch_size: int = 256,
+    invalid_as_zero: bool = False,                              # stesso significato di crop_norm_artifact
+):
+    """
+    Artifact unico con le stesse cartelle di crop_norm_artifact:
+      SAR/      (2, 4, H, W)  float32 [0,1], percentili 2-98 sulla serie
+      OPT/      (10, 4, H, W) float32 [0,1], percentili 2-98 sulla serie
+      OPT_RGB/  (3, 4, H, W)  float32 [0,1], true color per la visualizzazione
+      MASK/     (H, W)        uint8, copiata da mask_artifact (solo con include_mask=True)
+    """
+    project_data = dh.get_project("datasets")
+    max_part_bytes = int(max_part_gb * 1024 ** 3)
+    opt_bands_project = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
+    rgb_idx = [opt_bands_project.index(b) for b in ("B4", "B3", "B2")]
+
+    local_root = "/data/floods_anomalies_gee_cache_upload"
+    shutil.rmtree(local_root, ignore_errors=True)
+    os.makedirs(local_root, exist_ok=True)
+    cache_dirs = {"SAR": "/data/cache_gee_SAR", "OPT": "/data/cache_gee_OPT", "OPT_RGB": "/data/cache_gee_OPT_RGB"}
+    if include_mask:
+        cache_dirs["MASK"] = "/data/cache_gee_MASK"
+    for d in cache_dirs.values():
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, exist_ok=True)
+
+    n_ok, n_failed, n_with_flood, n_no_mask = 0, 0, 0, 0
+    try:
+        # ---------- download dei due artifact grezzi ----------
+        sar_zip_path = _scarica_zip_unico(project_data, gee_sar_artifact, "SAR.zip")
+        opt_zip_path = _scarica_zip_unico(project_data, gee_opt_artifact, "OPT.zip")
+        print(f"OK -> SAR.zip {os.path.getsize(sar_zip_path) / 1e9:.2f} GB | OPT.zip {os.path.getsize(opt_zip_path) / 1e9:.2f} GB", flush=True)
+
+        maschere = {}
+        if include_mask:
+            print(f"Download maschere: {mask_artifact}", flush=True)
+            mask_path = project_data.get_artifact(mask_artifact).download(f"/data/{mask_artifact}")
+            for part in sorted(os.listdir(os.path.join(mask_path, "MASK"))):
+                if part.endswith(".zip"):
+                    with zipfile.ZipFile(os.path.join(mask_path, "MASK", part)) as z:
+                        for n in z.namelist():
+                            if n.endswith(".npy"):
+                                maschere[n[:-4]] = (os.path.join(mask_path, "MASK", part), n)
+            print(f"OK -> {len(maschere)} maschere disponibili", flush=True)
+
+        with zipfile.ZipFile(sar_zip_path) as z_sar, zipfile.ZipFile(opt_zip_path) as z_opt:
+            idx_sar, idx_opt = _indice_istanti(z_sar, "SAR"), _indice_istanti(z_opt, "OPT")
+            ids = sorted(set(idx_sar) & set(idx_opt))
+            print(f"OK -> SAR {len(idx_sar)} serie | OPT {len(idx_opt)} serie | in comune {len(ids)}", flush=True)
+            if max_series > 0:
+                ids = ids[:max_series]
+
+            for ID in ids:
+                try:
+                    if include_mask and ID not in maschere:
+                        n_no_mask += 1
+                        raise ValueError(f"maschera assente in {mask_artifact}")
+
+                    raw_sar = _serie_da_zip(z_sar, idx_sar[ID], 2)       # (2, 4, H, W) dB, NaN = nodata
+                    raw_opt = _serie_da_zip(z_opt, idx_opt[ID], 10)      # (10, 4, H, W) DN, NaN = nodata
+                    raw_hw = raw_opt.shape[2:]
+
+                    # stesso ordine di crop_norm_artifact: ritaglio -> percentili sul ritaglio -> normalizzo -> padding
+                    raw_sar = _center_crop(raw_sar, patch_size)
+                    raw_opt = _center_crop(raw_opt, patch_size)
+                    invalid_sar = 100.0 * float(np.isnan(raw_sar).mean())
+                    invalid_opt = 100.0 * float(np.isnan(raw_opt).mean())
+
+                    im_sar = _pad_to(_percentile_normalize(raw_sar, invalid_as_zero), patch_size)
+                    im_opt = _pad_to(_percentile_normalize(raw_opt, invalid_as_zero), patch_size)
+                    im_rgb, rgb_stats = _true_color_rgb(raw_opt, rgb_idx, gain=rgb_gain, gamma=rgb_gamma)
+                    im_rgb = _pad_to(im_rgb, patch_size)
+
+                    if include_mask:
+                        part_path, nome = maschere[ID]
+                        with zipfile.ZipFile(part_path) as z:
+                            mask = np.load(io.BytesIO(z.read(nome)))
+
+                    np.save(os.path.join(cache_dirs["SAR"], f"{ID}.npy"), im_sar)
+                    np.save(os.path.join(cache_dirs["OPT"], f"{ID}.npy"), im_opt)
+                    np.save(os.path.join(cache_dirs["OPT_RGB"], f"{ID}.npy"), im_rgb)
+                    if include_mask:
+                        np.save(os.path.join(cache_dirs["MASK"], f"{ID}.npy"), mask)
+                        if (mask == 2).any():
+                            n_with_flood += 1
+
+                    n_ok += 1
+                    if n_ok <= 3 or n_ok % 500 == 0:
+                        print(f"  [{n_ok}] {ID} | immagine {tuple(raw_hw)} -> {im_opt.shape[2:]} | pixel non validi: "
+                              f"SAR {invalid_sar:.2f}%, OPT {invalid_opt:.2f}% | OPT_RGB {rgb_stats}", flush=True)
+                except Exception as e:
+                    n_failed += 1
+                    print(f"EXC -> serie {ID}: {e}", flush=True)
+
+        print(f"OK -> {n_ok} serie processate, {n_failed} fallite"
+              + (f" ({n_no_mask} senza maschera)" if include_mask else ""), flush=True)
+        if n_ok == 0:
+            return "TERMINATO -> nessuna serie processata, controlla i log EXC sopra"
+
+        for label in cache_dirs:
+            _write_cache_parts(cache_dirs[label], local_root, label, max_part_bytes)
+
+        print("Upload dell'intera cartella come artifact unico...", flush=True)
+        project_data.log_artifact(name=output_name, kind='artifact', source=local_root)
+        print(f"OK -> artifact unico caricato ({output_name})", flush=True)
+        shutil.rmtree(local_root, ignore_errors=True)
+
+    except Exception as e:
+        print(f"EXC -> costruzione cache fallita: {e}", flush=True)
+        print(traceback.format_exc(), flush=True)
+        raise
+
+    folders = ", ".join(f"{k}/" for k in cache_dirs)
+    flood_info = f"{n_with_flood} con flood, " if include_mask else ""
+    return f"TERMINATO -> {n_ok} serie in '{output_name}' ({folders}), {flood_info}{n_failed} fallite"
+
+
+
+def _leggi_tif_come_normali(zip_esterno, nome_zip_interno):
+    """Come read_tiff_from_zip delle normali: valori del tif così come sono (il -9999 del nodata GEE resta -9999),
+    solo i NaN diventano 0. (n_bande, H, W) float32"""
+    with zipfile.ZipFile(io.BytesIO(zip_esterno.read(nome_zip_interno))) as z_in:
+        tif = [n for n in z_in.namelist() if n.endswith(".tif")]
+        if not len(tif) == 1:
+            raise ValueError(f"{nome_zip_interno}: attesi 1 tif, trovati {len(tif)}")
+        with MemoryFile(z_in.read(tif[0])) as mem, mem.open() as src:
+            img = src.read()
+    return np.nan_to_num(img, nan=0.0).astype(np.float32)
+
+
+def _processa_come_normali(serie_temporale, patch_size, n_channels):
+    """Copia di Singlemodal_Loader._load_and_process delle normali, dalla lista dei 4 istanti già letti in poi:
+    ritaglio con la posizione calcolata sull'istante 1, percentili 2-98 con np.percentile su tutta la serie
+    (nodata compreso), clip [0,1], padding. Ritorna (im, p_low, p_high)"""
+    n_images = len(serie_temporale)
+    c_tot, h_tot, w_tot = serie_temporale[0].shape
+    start_y = max(0, (h_tot - patch_size) // 2)
+    start_x = max(0, (w_tot - patch_size) // 2)
+    pad_y = max(0, patch_size - h_tot)
+    pad_x = max(0, patch_size - w_tot)
+
+    cropped = []
+    for t in range(n_images):
+        img = serie_temporale[t]
+        img_channels = min(n_channels, img.shape[0])
+        cropped.append(img[:img_channels, start_y:start_y + patch_size, start_x:start_x + patch_size])
+
+    serie_to_array = np.stack(cropped, axis=1)
+    p_low = np.percentile(serie_to_array, 2)
+    p_high = np.percentile(serie_to_array, 98)
+    scale = p_high - p_low if (p_high - p_low) > 1e-6 else 1.0
+
+    im = np.zeros((n_channels, n_images, patch_size, patch_size), dtype=np.float32)
+    for t in range(n_images):
+        img_norm = (cropped[t] - p_low) / scale
+        img_norm = np.clip(img_norm, 0.0, 1.0)
+        img_channels = cropped[t].shape[0]
+        if pad_y > 0 or pad_x > 0:
+            img_norm = np.pad(img_norm, ((0, 0), (0, pad_y), (0, pad_x)), mode='constant', constant_values=0.0)
+        im[:img_channels, t, :, :] = img_norm
+    return im, float(p_low), float(p_high)
+
+
+@handler()
+def crop_norm_gee_come_normali(
+    gee_sar_artifact: str = "Floods_Anomalies_GEE_raw_SAR",
+    gee_opt_artifact: str = "Floods_Anomalies_GEE_raw_OPT",
+    mask_artifact: str = "Floods_Anomalies_v3_crop_norm",
+    output_name: str = "Floods_Anomalies_v6_crop_norm",
+    max_part_gb: float = 15.0,
+    max_series: int = 0,
+    rgb_gain: float = 2.5,
+    rgb_gamma: float = 2.2,
+    include_mask: bool = True,
+    patch_size: int = 256,
+):
+    """
+    Come crop_norm_gee_artifact, ma SAR/ e OPT/ sono lavorati ESATTAMENTE come le normali
+    (read_tiff_from_zip + Singlemodal_Loader._load_and_process): stesso trattamento del nodata,
+    stesso ritaglio, stessi percentili. OPT_RGB e MASK restano come in crop_norm_gee_artifact.
+    Nel log: quante serie hanno p2 sul nodata (p_low <= -9998), cioè quante finirebbero "schiacciate".
+    """
+    project_data = dh.get_project("datasets")
+    max_part_bytes = int(max_part_gb * 1024 ** 3)
+    opt_bands_project = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
+    rgb_idx = [opt_bands_project.index(b) for b in ("B4", "B3", "B2")]
+
+    local_root = "/data/floods_anomalies_gee_cn_upload"
+    shutil.rmtree(local_root, ignore_errors=True)
+    os.makedirs(local_root, exist_ok=True)
+    cache_dirs = {"SAR": "/data/cache_gcn_SAR", "OPT": "/data/cache_gcn_OPT", "OPT_RGB": "/data/cache_gcn_OPT_RGB"}
+    if include_mask:
+        cache_dirs["MASK"] = "/data/cache_gcn_MASK"
+    for d in cache_dirs.values():
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, exist_ok=True)
+
+    n_ok, n_failed, n_no_mask = 0, 0, 0
+    schiacciate = {"SAR": [], "OPT": []}                        # ID con p_low sul nodata
+    try:
+        sar_zip_path = _scarica_zip_unico(project_data, gee_sar_artifact, "SAR.zip")
+        opt_zip_path = _scarica_zip_unico(project_data, gee_opt_artifact, "OPT.zip")
+
+        maschere = {}
+        if include_mask:
+            mask_path = project_data.get_artifact(mask_artifact).download(f"/data/{mask_artifact}")
+            for part in sorted(os.listdir(os.path.join(mask_path, "MASK"))):
+                if part.endswith(".zip"):
+                    with zipfile.ZipFile(os.path.join(mask_path, "MASK", part)) as z:
+                        for n in z.namelist():
+                            if n.endswith(".npy"):
+                                maschere[n[:-4]] = (os.path.join(mask_path, "MASK", part), n)
+            print(f"OK -> {len(maschere)} maschere disponibili", flush=True)
+
+        with zipfile.ZipFile(sar_zip_path) as z_sar, zipfile.ZipFile(opt_zip_path) as z_opt:
+            idx_sar, idx_opt = _indice_istanti(z_sar, "SAR"), _indice_istanti(z_opt, "OPT")
+            ids = sorted(set(idx_sar) & set(idx_opt))
+            print(f"OK -> SAR {len(idx_sar)} serie | OPT {len(idx_opt)} serie | in comune {len(ids)}", flush=True)
+            if max_series > 0:
+                ids = ids[:max_series]
+
+            for ID in ids:
+                try:
+                    if include_mask and ID not in maschere:
+                        n_no_mask += 1
+                        raise ValueError(f"maschera assente in {mask_artifact}")
+                    if not sorted(idx_sar[ID]) == [1, 2, 3, 4] or not sorted(idx_opt[ID]) == [1, 2, 3, 4]:
+                        raise ValueError("istanti mancanti")
+
+                    # SAR e OPT esattamente come le normali
+                    serie = {}
+                    for mod, idx_mod, z, n_ch in (("SAR", idx_sar, z_sar, 2), ("OPT", idx_opt, z_opt, 10)):
+                        istanti = [_leggi_tif_come_normali(z, idx_mod[ID][t]) for t in (1, 2, 3, 4)]
+                        for t, im_t in enumerate(istanti, 1):
+                            if not im_t.shape[0] >= n_ch:
+                                raise ValueError(f"{mod} istante t{t}: {im_t.shape[0]} bande, attese almeno {n_ch}")
+                        im, p_low, p_high = _processa_come_normali(istanti, patch_size, n_ch)
+                        if p_low <= NODATA_GEE + 1:
+                            schiacciate[mod].append(ID)
+                        serie[mod] = im
+
+                    # OPT_RGB solo per la visualizzazione, come in crop_norm_gee_artifact (nodata = NaN)
+                    raw_opt = _center_crop(_serie_da_zip(z_opt, idx_opt[ID], 10), patch_size)
+                    im_rgb, _ = _true_color_rgb(raw_opt, rgb_idx, gain=rgb_gain, gamma=rgb_gamma)
+                    im_rgb = _pad_to(im_rgb, patch_size)
+
+                    if include_mask:
+                        part_path, nome = maschere[ID]
+                        with zipfile.ZipFile(part_path) as z:
+                            mask = np.load(io.BytesIO(z.read(nome)))
+
+                    np.save(os.path.join(cache_dirs["SAR"], f"{ID}.npy"), serie["SAR"])
+                    np.save(os.path.join(cache_dirs["OPT"], f"{ID}.npy"), serie["OPT"])
+                    np.save(os.path.join(cache_dirs["OPT_RGB"], f"{ID}.npy"), im_rgb)
+                    if include_mask:
+                        np.save(os.path.join(cache_dirs["MASK"], f"{ID}.npy"), mask)
+                    n_ok += 1
+                    if n_ok <= 3 or n_ok % 500 == 0:
+                        print(f"  [{n_ok}] {ID} ok", flush=True)
+                except Exception as e:
+                    n_failed += 1
+                    print(f"EXC -> serie {ID}: {e}", flush=True)
+
+        print(f"OK -> {n_ok} serie processate, {n_failed} fallite"
+              + (f" ({n_no_mask} senza maschera)" if include_mask else ""), flush=True)
+        for mod, lista_id in schiacciate.items():
+            print(f"{mod}: {len(lista_id)} serie su {n_ok} ({100 * len(lista_id) / max(n_ok, 1):.2f}%) con p2 sul nodata "
+                  f"(valori veri schiacciati verso 1), es. {lista_id[:5]}", flush=True)
+        if n_ok == 0:
+            return "TERMINATO -> nessuna serie processata, controlla i log EXC sopra"
+
+        for label in cache_dirs:
+            _write_cache_parts(cache_dirs[label], local_root, label, max_part_bytes)
+        project_data.log_artifact(name=output_name, kind='artifact', source=local_root)
+        print(f"OK -> artifact unico caricato ({output_name})", flush=True)
+        shutil.rmtree(local_root, ignore_errors=True)
+
+    except Exception as e:
+        print(f"EXC -> costruzione cache fallita: {e}", flush=True)
+        print(traceback.format_exc(), flush=True)
+        raise
+
+    return (f"TERMINATO -> {n_ok} serie in '{output_name}', {n_failed} fallite | "
+            f"p2 sul nodata: SAR {len(schiacciate['SAR'])}, OPT {len(schiacciate['OPT'])}")

@@ -1,0 +1,200 @@
+{
+  "versione": "net_v10_ms_centerFix_ep30",
+  "scelte_lette": [
+    "./scelta_v10_fix_encoder_fine.json",
+    "./scelta_v10_fix_pre_proj.json"
+  ],
+  "seed": 0,
+  "soglia_doppioni": 0.95,
+  "guadagno_min": 0.002,
+  "p_min": 0.9,
+  "tenuti": [
+    "encoder_fine OPT+SAR",
+    "encoder_fine OPT",
+    "encoder_fine SAR",
+    "pre_proj OPT+SAR",
+    "pre_proj OPT",
+    "pre_proj SAR",
+    "encoder_fine late OPT+SAR"
+  ],
+  "rappresentanti": {
+    "encoder_fine OPT": {
+      "punto": "encoder_fine",
+      "versione": "net_v10_ms_centerFix_ep30",
+      "score": "std knn k1",
+      "chiave": "encoder_fine__g16__OPT__std__knn__k1",
+      "AUROC A": 0.8141900514991817,
+      "late": false
+    },
+    "encoder_fine SAR": {
+      "punto": "encoder_fine",
+      "versione": "net_v10_ms_centerFix_ep30",
+      "score": "lw knn k10",
+      "chiave": "encoder_fine__g8__SAR__lw__knn__k10",
+      "AUROC A": 0.8086929267450416,
+      "late": false
+    },
+    "encoder_fine OPT+SAR": {
+      "punto": "encoder_fine",
+      "versione": "net_v10_ms_centerFix_ep30",
+      "score": "std knn k1",
+      "chiave": "encoder_fine__g16__OPT+SAR__std__knn__k1",
+      "AUROC A": 0.8496633034547993,
+      "late": false
+    },
+    "encoder_fine late OPT+SAR": {
+      "punto": "encoder_fine",
+      "versione": "net_v10_ms_centerFix_ep30",
+      "score": "std knn k1 \u00d70.50 + lw knn k10 \u00d70.50",
+      "chiave": "late|encoder_fine__g16__OPT__std__knn__k1|encoder_fine__g8__SAR__lw__knn__k10|w0.50",
+      "AUROC A": 0.8499667182158962,
+      "late": true
+    },
+    "pre_proj OPT": {
+      "punto": "pre_proj",
+      "versione": "net_v10_ms_centerFix_ep30",
+      "score": "std knn k1",
+      "chiave": "pre_proj__g8__OPT__std__knn__k1",
+      "AUROC A": 0.7520306893082894,
+      "late": false
+    },
+    "pre_proj SAR": {
+      "punto": "pre_proj",
+      "versione": "net_v10_ms_centerFix_ep30",
+      "score": "std_canale knn k1",
+      "chiave": "pre_proj__g8__SAR__std_canale__knn__k1",
+      "AUROC A": 0.7176835127546807,
+      "late": false
+    },
+    "pre_proj OPT+SAR": {
+      "punto": "pre_proj",
+      "versione": "net_v10_ms_centerFix_ep30",
+      "score": "std_canale knn k1",
+      "chiave": "pre_proj__g8__OPT+SAR__std_canale__knn__k1",
+      "AUROC A": 0.7611762983649385,
+      "late": false
+    },
+    "pre_proj late": {
+      "punto": "pre_proj",
+      "versione": "net_v10_ms_centerFix_ep30",
+      "score": "std knn k1 \u00d70.65 + std_canale knn k1 \u00d70.35",
+      "chiave": "late|pre_proj__g8__OPT__std__knn__k1|pre_proj__g8__SAR__std_canale__knn__k1|w0.65",
+      "AUROC A": 0.7675035909293375,
+      "late": true
+    }
+  },
+  "candidate": {
+    "singolo": {
+      "componenti": [
+        "encoder_fine late OPT+SAR"
+      ],
+      "regola": "media"
+    },
+    "coppia": {
+      "componenti": [
+        "encoder_fine OPT",
+        "encoder_fine SAR"
+      ],
+      "regola": "media"
+    },
+    "avanti fisher": {
+      "componenti": [
+        "encoder_fine late OPT+SAR",
+        "pre_proj OPT"
+      ],
+      "regola": "fisher"
+    },
+    "trio media": {
+      "componenti": [
+        "encoder_fine OPT",
+        "encoder_fine SAR",
+        "pre_proj SAR"
+      ],
+      "regola": "media"
+    },
+    "trio media_z": {
+      "componenti": [
+        "encoder_fine OPT",
+        "encoder_fine SAR",
+        "pre_proj SAR"
+      ],
+      "regola": "media_z"
+    }
+  },
+  "scelta": "trio media_z",
+  "conferma_B": {
+    "singolo": {
+      "AUROC A": 0.85,
+      "AUROC B": 0.8722,
+      "\u0394 vs singolo": 0.0,
+      "P(\u0394>0)": NaN
+    },
+    "coppia": {
+      "AUROC A": 0.85,
+      "AUROC B": 0.8722,
+      "\u0394 vs singolo": -0.0,
+      "P(\u0394>0)": 0.0
+    },
+    "avanti fisher": {
+      "AUROC A": 0.8602,
+      "AUROC B": 0.8798,
+      "\u0394 vs singolo": 0.0075,
+      "P(\u0394>0)": 0.996
+    },
+    "trio media": {
+      "AUROC A": 0.8459,
+      "AUROC B": 0.8655,
+      "\u0394 vs singolo": -0.0067,
+      "P(\u0394>0)": 0.032
+    },
+    "trio media_z": {
+      "AUROC A": 0.8512,
+      "AUROC B": 0.87,
+      "\u0394 vs singolo": -0.0022,
+      "P(\u0394>0)": 0.224
+    }
+  },
+  "soglie": {
+    "FA 5%": 1.266602,
+    "FA 10%": 0.900367,
+    "FA 15%": 0.72021,
+    "FA 20%": 0.539615,
+    "FA 25%": 0.397535,
+    "FA 30%": 0.282846
+  },
+  "pesi": {
+    "regola": "media_z",
+    "componenti": [
+      "encoder_fine OPT",
+      "encoder_fine SAR",
+      "pre_proj SAR"
+    ],
+    "valori": {
+      "media_z": {
+        "encoder_fine OPT": 0.3333333333333333,
+        "encoder_fine SAR": 0.3333333333333333,
+        "pre_proj SAR": 0.3333333333333333
+      },
+      "gls": {
+        "encoder_fine OPT": 0.30766420151298635,
+        "encoder_fine SAR": 0.3392724507606149,
+        "pre_proj SAR": 0.3530633477263988
+      },
+      "fisher": {
+        "encoder_fine OPT": 0.4066869695652964,
+        "encoder_fine SAR": 0.40515246131516364,
+        "pre_proj SAR": 0.18816056911953996
+      },
+      "griglia (su A)": {
+        "encoder_fine OPT": 0.4,
+        "encoder_fine SAR": 0.45,
+        "pre_proj SAR": 0.15
+      }
+    },
+    "forze_d_su_A": {
+      "encoder_fine OPT": 1.2635194375156984,
+      "encoder_fine SAR": 1.2347354014747944,
+      "pre_proj SAR": 0.8145497845389648
+    }
+  }
+}

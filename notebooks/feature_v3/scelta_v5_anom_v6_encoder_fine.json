@@ -1,0 +1,73 @@
+{
+  "versione": "net_v5_anomaly_v6",
+  "punto": "encoder_fine",
+  "job": "punteggi_knn_v5_anom_v6_encoder_fine_g16",
+  "seed": 0,
+  "regola": {
+    "p_eq": 0.1,
+    "k_rel": null,
+    "n_conf": 10,
+    "complessita_spazio": {
+      "euc": 0,
+      "std": 0,
+      "lw": 1,
+      "lw_blocchi": 1,
+      "pca 80%": 1,
+      "pca 95%": 1
+    },
+    "complessita_score": {
+      "knn": 0,
+      "centro": 0,
+      "mahalanobis": 0,
+      "knn_rel": 1,
+      "spe": 1
+    }
+  },
+  "migliori": {
+    "OPT": {
+      "chiave": "encoder_fine__g1__OPT__std__knn__k1",
+      "job": "punteggi_knn_v5_anom_v6_encoder_fine_g1",
+      "score": "g1 std knn k1",
+      "AUROC A": 0.8682,
+      "AUROC B": 0.8715
+    },
+    "SAR": {
+      "chiave": "encoder_fine__g2__SAR__std__knn_rel__k10",
+      "job": "punteggi_knn_v5_anom_v6_encoder_fine_g2",
+      "score": "g2 std knn_rel k10",
+      "AUROC A": 0.8384,
+      "AUROC B": 0.858
+    },
+    "OPT+SAR": {
+      "chiave": "encoder_fine__g1__OPT+SAR__lw_blocchi__knn_rel__k10",
+      "job": "punteggi_knn_v5_anom_v6_encoder_fine_g1",
+      "score": "g1 lw_blocchi knn_rel k10",
+      "AUROC A": 0.9225,
+      "AUROC B": 0.9222
+    },
+    "late OPT+SAR": {
+      "chiave": "late|encoder_fine__g1__OPT__lw__knn_rel__k10|encoder_fine__g4__SAR__std__knn_rel__k5|w0.55",
+      "job": "punteggi_knn_v5_anom_v6_encoder_fine_g1",
+      "score": "g1 lw knn_rel k10 \u00d70.55 + g4 std knn_rel k5 \u00d70.45",
+      "AUROC A": 0.9003,
+      "AUROC B": 0.9058
+    }
+  },
+  "late": {
+    "OPT": "encoder_fine__g1__OPT__lw__knn_rel__k10",
+    "job_OPT": "punteggi_knn_v5_anom_v6_encoder_fine_g1",
+    "SAR": "encoder_fine__g4__SAR__std__knn_rel__k5",
+    "job_SAR": "punteggi_knn_v5_anom_v6_encoder_fine_g4",
+    "w_ottico": 0.55,
+    "percentile_su": "thr riferimento (IDX_RIF)"
+  },
+  "scelta": "OPT+SAR",
+  "soglie": {
+    "FA 5%": 1.413389,
+    "FA 10%": 1.311585,
+    "FA 15%": 1.264214,
+    "FA 20%": 1.214386,
+    "FA 25%": 1.186814,
+    "FA 30%": 1.165432
+  }
+}
