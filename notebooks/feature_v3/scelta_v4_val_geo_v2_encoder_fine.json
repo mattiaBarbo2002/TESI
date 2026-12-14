@@ -1,0 +1,73 @@
+{
+  "versione": "net_v4_val_geo_v2",
+  "punto": "encoder_fine",
+  "job": "punteggi_knn_v4_val_geo_v2_encoder_fine_g16",
+  "seed": 0,
+  "regola": {
+    "p_eq": 0.1,
+    "k_rel": null,
+    "n_conf": 10,
+    "complessita_spazio": {
+      "euc": 0,
+      "std": 0,
+      "lw": 1,
+      "lw_blocchi": 1,
+      "pca 80%": 1,
+      "pca 95%": 1
+    },
+    "complessita_score": {
+      "knn": 0,
+      "centro": 0,
+      "mahalanobis": 0,
+      "knn_rel": 1,
+      "spe": 1
+    }
+  },
+  "migliori": {
+    "OPT": {
+      "chiave": "encoder_fine__g16__OPT__std__knn__k5",
+      "job": "punteggi_knn_v4_val_geo_v2_encoder_fine_g16",
+      "score": "g16 std knn k5",
+      "AUROC A": 0.774,
+      "AUROC B": 0.8012
+    },
+    "SAR": {
+      "chiave": "encoder_fine__g8__SAR__lw__knn__k5",
+      "job": "punteggi_knn_v4_val_geo_v2_encoder_fine_g8",
+      "score": "g8 lw knn k5",
+      "AUROC A": 0.8209,
+      "AUROC B": 0.8294
+    },
+    "OPT+SAR": {
+      "chiave": "encoder_fine__g16__OPT+SAR__std__knn__k1",
+      "job": "punteggi_knn_v4_val_geo_v2_encoder_fine_g16",
+      "score": "g16 std knn k1",
+      "AUROC A": 0.8028,
+      "AUROC B": 0.8301
+    },
+    "late OPT+SAR": {
+      "chiave": "late|encoder_fine__g2__OPT__pca11__knn__k5|encoder_fine__g8__SAR__pca538__spe__-|w0.35",
+      "job": "punteggi_knn_v4_val_geo_v2_encoder_fine_g2",
+      "score": "g2 pca 80% knn k5 \u00d70.35 + g8 pca 95% spe \u00d70.65",
+      "AUROC A": 0.851,
+      "AUROC B": 0.8549
+    }
+  },
+  "late": {
+    "OPT": "encoder_fine__g2__OPT__pca11__knn__k5",
+    "job_OPT": "punteggi_knn_v4_val_geo_v2_encoder_fine_g2",
+    "SAR": "encoder_fine__g8__SAR__pca538__spe__-",
+    "job_SAR": "punteggi_knn_v4_val_geo_v2_encoder_fine_g8",
+    "w_ottico": 0.35,
+    "percentile_su": "thr riferimento (IDX_RIF)"
+  },
+  "scelta": "late OPT+SAR",
+  "soglie": {
+    "FA 5%": 0.877158,
+    "FA 10%": 0.811468,
+    "FA 15%": 0.757687,
+    "FA 20%": 0.719124,
+    "FA 25%": 0.67741,
+    "FA 30%": 0.638973
+  }
+}

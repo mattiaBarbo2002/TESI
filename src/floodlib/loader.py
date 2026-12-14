@@ -167,7 +167,7 @@ class Singlemodal_Loader(Dataset):
 
 class MoCo2encodersLoader(Dataset):
     def __init__(self, listIDs, sar_map, opt_map, transform, patch_size=256,
-             n_images1=4, n_channels1=2, n_images2=4, n_channels2=10):
+             n_images1=4, n_channels1=2, n_images2=4, n_channels2=10, evento_idx=None):
         self.listIDs = listIDs
         self.sar_map = sar_map
         self.opt_map = opt_map
@@ -177,6 +177,11 @@ class MoCo2encodersLoader(Dataset):
         self.n_channels1 = n_channels1
         self.n_images2 = n_images2
         self.n_channels2 = n_channels2
+        self.evento_idx = evento_idx          
+        if evento_idx is not None:
+            mancanti = {i.split("_")[0] for i in listIDs} - set(evento_idx)
+            if mancanti:
+                raise Exception(f"MoCo2encodersLoader: eventi senza indice, es. {sorted(mancanti)[:3]}")
 
         self.cache_dir_sar = "/data/cache_SAR"
         self.cache_dir_opt = "/data/cache_OPT"
@@ -267,6 +272,10 @@ class MoCo2encodersLoader(Dataset):
             im_q = im_opt
             im_k = im_sar
 
+        if self.evento_idx is not None:
+            ev = torch.tensor(self.evento_idx[ID.split("_")[0]], dtype=torch.long)
+            return im_q, im_k, ev, torch.tensor(index, dtype=torch.long)
+        
         return im_q, im_k
 
     def __len__(self):

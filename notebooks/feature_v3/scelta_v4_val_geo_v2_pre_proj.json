@@ -1,0 +1,75 @@
+{
+  "versione": "net_v4_val_geo_v2",
+  "punto": "pre_proj",
+  "job": "punteggi_knn_v4_val_geo_v2_pre_proj_g4",
+  "seed": 0,
+  "regola": {
+    "p_eq": 0.1,
+    "k_rel": null,
+    "n_conf": 10,
+    "complessita_spazio": {
+      "euc": 0,
+      "std": 0,
+      "cos_centrato": 0,
+      "cos_centrato_mod": 0,
+      "lw": 1,
+      "lw_blocchi": 1,
+      "pca 80%": 1,
+      "pca 95%": 1
+    },
+    "complessita_score": {
+      "knn": 0,
+      "centro": 0,
+      "mahalanobis": 0,
+      "knn_rel": 1,
+      "spe": 1
+    }
+  },
+  "migliori": {
+    "OPT": {
+      "chiave": "pre_proj__g1__OPT__std__knn__k1",
+      "job": "punteggi_knn_v4_val_geo_v2_pre_proj_g1",
+      "score": "g1 std knn k1",
+      "AUROC A": 0.7352,
+      "AUROC B": 0.7567
+    },
+    "SAR": {
+      "chiave": "pre_proj__g4__SAR__std__knn_rel__k10",
+      "job": "punteggi_knn_v4_val_geo_v2_pre_proj_g4",
+      "score": "g4 std knn_rel k10",
+      "AUROC A": 0.786,
+      "AUROC B": 0.798
+    },
+    "OPT+SAR": {
+      "chiave": "pre_proj__g4__OPT+SAR__pca1091__knn_rel__k10",
+      "job": "punteggi_knn_v4_val_geo_v2_pre_proj_g4",
+      "score": "g4 pca 95% knn_rel k10",
+      "AUROC A": 0.7659,
+      "AUROC B": 0.7821
+    },
+    "late OPT+SAR": {
+      "chiave": "late|pre_proj__g1__OPT__std__knn__k1|pre_proj__g4__SAR__std__knn_rel__k10|w0.35",
+      "job": "punteggi_knn_v4_val_geo_v2_pre_proj_g1",
+      "score": "g1 std knn k1 \u00d70.35 + g4 std knn_rel k10 \u00d70.65",
+      "AUROC A": 0.8006,
+      "AUROC B": 0.8152
+    }
+  },
+  "late": {
+    "OPT": "pre_proj__g1__OPT__std__knn__k1",
+    "job_OPT": "punteggi_knn_v4_val_geo_v2_pre_proj_g1",
+    "SAR": "pre_proj__g4__SAR__std__knn_rel__k10",
+    "job_SAR": "punteggi_knn_v4_val_geo_v2_pre_proj_g4",
+    "w_ottico": 0.35,
+    "percentile_su": "thr riferimento (IDX_RIF)"
+  },
+  "scelta": "late OPT+SAR",
+  "soglie": {
+    "FA 5%": 0.885633,
+    "FA 10%": 0.814335,
+    "FA 15%": 0.758885,
+    "FA 20%": 0.716824,
+    "FA 25%": 0.668242,
+    "FA 30%": 0.630529
+  }
+}

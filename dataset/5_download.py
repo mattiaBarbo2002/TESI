@@ -43,7 +43,7 @@ FRAZ_OLTRE_SOGLIA_MAX = 0.5
 
 CSV_PATH = os.path.join(PROJECT_ROOT, "csv", "complete_series.csv")
 
-# cartelle
+# cartellede
 S1_FOLDER = os.path.join(PROJECT_ROOT, "data", "dataset", "SAR")
 S2_FOLDER = os.path.join(PROJECT_ROOT, "data", "dataset", "OPT")
 

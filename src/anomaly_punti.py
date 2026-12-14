@@ -4733,6 +4733,7 @@ def estrai_vettori_2(
     moco_ms: bool = False,
     moco_ms_pre: bool = False,
     moco_dense: bool = False,
+    moco_ev: bool = False,
 
     do_encoder: bool = True,                        # latente autoencoder + pooling di moco
     do_encoder_fine: bool = False,                  # latente autoencoder + pooling pool_fine
@@ -4749,6 +4750,10 @@ def estrai_vettori_2(
     max_fit_series: int = 0,                        # 0 = tutte; altrimenti campione casuale
     weights_version: str = "",
     weights_artifact: str = "",
+
+
+
+    peso_stesso_evento: float = 1.0,
 ):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print('Using device:', device, "\n", flush=True)
@@ -4827,6 +4832,14 @@ def estrai_vettori_2(
                     base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,
                     dim=moco_dim, K=moco_k, m=moco_m, T=moco_t,
                     hidden_channels_dim=hidden_channels_dim, pool_grid=pool_grid,
+                ).to(device)
+                w_path = scarica_pesi(f"moco_2D_weights_{moco_version}")
+            elif moco_ev:
+                model = MoCo2encoders_2d_ev(
+                    base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,
+                    dim=moco_dim, K=moco_k, m=moco_m, T=moco_t, symmetric=False, device=device,
+                    hidden_channels_dim=hidden_channels_dim, simple_proj=simple_proj, pool_grid=pool_grid,
+                    peso_stesso_evento=peso_stesso_evento,
                 ).to(device)
                 w_path = scarica_pesi(f"moco_2D_weights_{moco_version}")
             else:

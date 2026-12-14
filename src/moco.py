@@ -29,6 +29,7 @@ from floodlib.builder import MoCo2encoders_Bot
 from floodlib.builder import MoCo2encoders_attn
 from floodlib.builder import MoCo2encoders_ms
 from floodlib.builder import MoCo2encoders_ms_pre
+from floodlib.builder import MoCo2encoders_2d_ev
 
 from floodlib.mocoDense import MoCo2encoders_dense
 from floodlib.mocoDense import MoCo2encoders_dense3
@@ -224,6 +225,7 @@ def train_moco_1D(
             patch_size=patch_size,
             n_images1=n_images1, n_channels1=n_channels1,
             n_images2=n_images2, n_channels2=n_channels2,
+            evento_idx=evento_idx,
         )
     except Exception as e:
         print(f"EXC -> MoCo2encodersLoader: {e}", flush=True)
@@ -2953,6 +2955,8 @@ def train_val_moco_2D(
 
     blocco_deg: float = 2.0,        # split spaziale: lato della cella in gradi
     buffer_km: float = 10.0,   
+    split_ae_sar: str = "",         # SPLIT AE: job_name dell'autoencoder SAR da cui prendere le liste train/val
+    split_ae_opt: str = "",         # SPLIT AE: job_name dell'autoencoder OPT (deve avere le stesse liste del SAR)
 ):
     if select_on not in ("val", "train"):
         raise Exception(f"select_on deve essere 'val' o 'train', non {select_on}")
@@ -3096,6 +3100,37 @@ def train_val_moco_2D(
         print(f"eventi: {len(n_per_evento) - len(eventi_val)} train, {len(eventi_val)} val "
               f"| quota serie in val {len(test_ids) / len(train_data_IDS):.1%}", flush=True)
 
+
+    # SPLIT AE: train/val letti dalle liste degli autoencoder -> MoCo usa esattamente il loro split
+    if split_ae_sar or split_ae_opt:
+        if not (split_ae_sar and split_ae_opt):
+            raise Exception("indica sia split_ae_sar sia split_ae_opt")
+
+        def lista(nome):
+            p = project_work.get_artifact(nome).download(f"/data/{nome}.json", overwrite=True)
+            with open(p) as f:
+                return json.load(f)
+
+        liste = {s: {t: lista(f"autoencoder_2D_{s}_{t}_{job}") for t in ("trainIdsList", "testIdsList")}
+                 for s, job in (("SAR", split_ae_sar), ("OPT", split_ae_opt))}
+
+        # i due autoencoder devono avere lo stesso split
+        for t in ("trainIdsList", "testIdsList"):
+            if not set(liste["SAR"][t]) == set(liste["OPT"][t]):
+                raise Exception(f"{t}: liste diverse tra autoencoder SAR ({split_ae_sar}) e OPT ({split_ae_opt})")
+        ae_train, ae_test = liste["SAR"]["trainIdsList"], liste["SAR"]["testIdsList"]
+
+        if set(ae_train) & set(ae_test):
+            raise Exception("serie in comune tra train e val degli autoencoder")
+        if not set(ae_train) | set(ae_test) <= set(train_data_IDS):
+            raise Exception("serie dello split degli autoencoder non presenti nel dataset")
+
+        # confronto con lo split calcolato qui da split_mode: avvisa se sono diversi
+        if not (set(ae_train) == set(train_ids) and set(ae_test) == set(test_ids)):
+            print(f"ATTENZIONE -> lo split '{split_mode}' calcolato qui è diverso da quello degli autoencoder: "
+                  f"uso quello degli autoencoder", flush=True)
+        train_ids, test_ids = ae_train, ae_test
+        print(f"OK -> split dagli autoencoder: {len(train_ids)} train, {len(test_ids)} val", flush=True)
 
     # salvataggio log liste train e test
     with open(f'train_ids_{job_name}.json', 'w') as f:
@@ -3556,3 +3591,586 @@ def val_moco_2D(
         print(f"EXC -> upload risultati: {e}", flush=True)
 
     return "TERMINATO -> val moco 2D"
+
+
+@handler()
+def train_val_moco_2D_v2(
+    job_name: str = "nome_job",
+    dataset: str = "Test",
+    weights_encoder_sar: str = "train_sar_1D_v1_Standard_200",
+    weights_encoder_opt: str = "train_opt_1D_v1_Standard_200",
+    hidden_channels_dim: int = 64,
+    simple_proj: bool = True,
+    pool_grid: int = 1,
+    resume: bool = True,
+    lr_min: float = 0.0003,
+    cosine: bool = False,
+    time_debug: bool = False,
+    split_mode: str = "random",
+
+    epochs: int = 200,
+    batch_size: int = 16,
+    lr: float = 0.03,
+    weight_decay: float = 1e-4,
+    momentum: float = 0.9,
+    patch_size: int = 256,
+    n_images1: int = 4, n_channels1: int = 2,       # sar
+    n_images2: int = 4, n_channels2: int = 10,      # ottico
+    moco_dim: int = 128,
+    moco_k: int = 1024,
+    moco_m: float = 0.999,
+    moco_t: float = 0.07,
+    symmetric: bool = False,
+    workers: int = 0,
+    patience: int = 20,
+    min_delta: float = 1e-4,
+    init_from: str = "",
+    weights_version: str = "",
+    metrics_version: str = "",
+    save_every: int = 0,
+
+    select_on: str = "val",         # VAL: "val" -> pesi migliori ed early stopping sulla val_loss, "train" -> come prima
+    val_neg: int = 0,               # VAL: negativi per la val_loss, 0 = moco_k (stessa scala della train_loss)
+    val_rip: int = 10,              # VAL: permutazioni casuali dei gruppi di negativi
+    val_batch_size: int = 128,      # VAL: solo testa, gli encoder non si ripassano -> può essere grande
+
+    blocco_deg: float = 2.0,        # split spaziale: lato della cella in gradi
+    buffer_km: float = 10.0,   
+    split_ae_sar: str = "",         # SPLIT AE: job_name dell'autoencoder SAR da cui prendere le liste train/val
+    split_ae_opt: str = "",         # SPLIT AE: job_name dell'autoencoder OPT (deve avere le stesse liste del SAR)
+    
+    peso_stesso_evento: float = 1.0,
+    coda_evento: int = 0,
+):
+    if select_on not in ("val", "train"):
+        raise Exception(f"select_on deve essere 'val' o 'train', non {select_on}")
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print('Using device:', device, "\n", flush=True)
+
+    torch.backends.cudnn.benchmark = True
+
+    # progetti digital hub
+    project_work = dh.get_project("floods")
+    project_data = dh.get_project("datasets")
+
+    sar_zip_map = {}
+    opt_zip_map = {}
+    train_data_SAR_IDS = []
+    train_data_OPT_IDS = []
+
+    # download dataset
+    print(f"Download dataset: {dataset}", flush=True)
+    dataset_path = project_data.get_artifact(f"Floods_{dataset}_crop_norm").download("/data/dataset_floods")
+    print("OK -> Download terminato")
+
+    try:
+        os.makedirs("/data/cache_SAR", exist_ok=True)
+        part_files = sorted(glob(os.path.join(dataset_path, "SAR", "part*.zip")))
+        if part_files:
+            for part_path in part_files:
+                with zipfile.ZipFile(part_path, 'r') as z:
+                    z.extractall("/data/cache_SAR")
+            train_data_SAR_IDS = [f[:-4] for f in os.listdir("/data/cache_SAR") if f.endswith('.npy')]
+            print(f"OK -> SAR caricato: {len(train_data_SAR_IDS)} serie", flush=True)
+    except Exception as e:
+        print(f"EXC -> caricamento SAR: {e}", flush=True)
+
+
+    try:
+        os.makedirs("/data/cache_OPT", exist_ok=True)
+        part_files = sorted(glob(os.path.join(dataset_path, "OPT", "part*.zip")))
+        if part_files:
+            for part_path in part_files:
+                with zipfile.ZipFile(part_path, 'r') as z:
+                    z.extractall("/data/cache_OPT")
+            train_data_OPT_IDS = [f[:-4] for f in os.listdir("/data/cache_OPT") if f.endswith('.npy')]
+            print(f"OK -> OPT caricato: {len(train_data_OPT_IDS)} serie", flush=True)
+    except Exception as e:
+        print(f"EXC -> caricamento OPT: {e}", flush=True)
+
+    # ordinamento
+    train_data_IDS = sorted(set(train_data_SAR_IDS) & set(train_data_OPT_IDS))
+    print(f"{len(train_data_IDS)} serie complete SAR e OPT", flush=True)
+
+        # split 80/20: split_mode="random" come prima, "eventi" = ogni evento tutto in train o tutto in val
+    if split_mode not in ("random", "eventi", "spaziale"):
+        raise Exception(f"split_mode deve essere 'random' o 'eventi' o 'spaziale, non {split_mode}")
+
+    if split_mode == "random":
+        random.seed(42)
+        shuffled_ids = train_data_IDS.copy()
+        random.shuffle(shuffled_ids)
+        split_idx = int(len(shuffled_ids) * 0.8)
+        train_ids = shuffled_ids[:split_idx]
+        test_ids = shuffled_ids[split_idx:]
+
+    elif split_mode == "spaziale":
+        p = project_work.get_artifact("metadati_normali_dataset").download("/data/metadati.csv", overwrite=True)
+        meta = pd.read_csv(p)
+        lat = meta.Lat_Centro_SAR.fillna(meta.Lat_Centro_OPT)          # 50 serie senza coordinate SAR
+        lon = meta.Lon_Centro_SAR.fillna(meta.Lon_Centro_OPT)
+        coord = dict(zip(meta.Nome_Serie, zip(lat, lon)))
+        mancanti = [i for i in train_data_IDS if i not in coord or np.isnan(coord[i][0])]
+        if mancanti:
+            raise Exception(f"{len(mancanti)} serie senza coordinate, es. {mancanti[:3]}")
+
+        def regione(la, lo):                                          # macro-regioni per la stratificazione
+            if lo < -30: return "Americhe"
+            if la > 35 and lo < 45: return "Europa"
+            if lo < 60 and la <= 35: return "Africa/MO"
+            if lo >= 110 and la < -10: return "Oceania"
+            return "Asia"
+
+        cella = {i: (int(coord[i][0] // blocco_deg), int(coord[i][1] // blocco_deg)) for i in train_data_IDS}
+        serie_cella = {}
+        for i in train_data_IDS:
+            serie_cella.setdefault(cella[i], []).append(i)
+        reg_cella = {c: regione(np.mean([coord[i][0] for i in s]), np.mean([coord[i][1] for i in s]))
+                     for c, s in serie_cella.items()}
+
+        # per ogni regione: celle in ordine casuale, in validazione finché c'è spazio nel 20% della regione
+        rng = random.Random(42)
+        celle_val = set()
+        for r in sorted(set(reg_cella.values())):
+            celle_r = sorted(c for c in serie_cella if reg_cella[c] == r)
+            rng.shuffle(celle_r)
+            obiettivo, n_val = 0.2 * sum(len(serie_cella[c]) for c in celle_r), 0
+            for c in celle_r:
+                if n_val + len(serie_cella[c]) <= obiettivo:
+                    celle_val.add(c)
+                    n_val += len(serie_cella[c])
+
+        test_ids = [i for i in train_data_IDS if cella[i] in celle_val]
+        train_ids = [i for i in train_data_IDS if cella[i] not in celle_val]
+
+        # fascia di rispetto: tolte dal train le serie troppo vicine a una di validazione
+        if buffer_km > 0:
+            from sklearn.neighbors import BallTree
+            albero = BallTree(np.radians([coord[i] for i in test_ids]), metric="haversine")
+            d, _ = albero.query(np.radians([coord[i] for i in train_ids]), k=1)
+            vicine = d[:, 0] * 6371 < buffer_km
+            train_ids = [i for i, v in zip(train_ids, vicine) if not v]
+            print(f"buffer {buffer_km} km: tolte dal train {int(vicine.sum())} serie", flush=True)
+
+        if set(cella[i] for i in train_ids) & celle_val:
+            raise Exception("una cella è sia in train sia in validazione")
+        print(f"celle: {len(serie_cella) - len(celle_val)} train, {len(celle_val)} val | "
+              f"quota serie in val {len(test_ids) / len(train_data_IDS):.1%}", flush=True)    
+        
+    else:
+        evento = {i: i.split("_")[0] for i in train_data_IDS}           # VERIFICA: l'evento è il prefisso prima di "_"
+        n_per_evento = {}
+        for i in train_data_IDS:
+            n_per_evento[evento[i]] = n_per_evento.get(evento[i], 0) + 1
+        eventi = sorted(n_per_evento)
+        random.Random(42).shuffle(eventi)
+
+        # aggiunge eventi alla validazione finché non supera il 20% delle serie;
+        # un evento che farebbe sforare resta in train e si prova il successivo
+        obiettivo = 0.2 * len(train_data_IDS)
+        eventi_val, n_val = set(), 0
+        for ev in eventi:
+            if n_val + n_per_evento[ev] <= obiettivo:
+                eventi_val.add(ev)
+                n_val += n_per_evento[ev]
+        train_ids = [i for i in train_data_IDS if evento[i] not in eventi_val]
+        test_ids = [i for i in train_data_IDS if evento[i] in eventi_val]
+
+        if not len(eventi_val) > 0:
+            raise Exception("nessun evento in validazione: un singolo evento supera il 20% delle serie?")
+        if set(evento[i] for i in train_ids) & eventi_val:
+            raise Exception("un evento è sia in train sia in validazione")
+        print(f"eventi: {len(n_per_evento) - len(eventi_val)} train, {len(eventi_val)} val "
+              f"| quota serie in val {len(test_ids) / len(train_data_IDS):.1%}", flush=True)
+
+
+    # SPLIT AE: train/val letti dalle liste degli autoencoder -> MoCo usa esattamente il loro split
+    if split_ae_sar or split_ae_opt:
+        if not (split_ae_sar and split_ae_opt):
+            raise Exception("indica sia split_ae_sar sia split_ae_opt")
+
+        def lista(nome):
+            p = project_work.get_artifact(nome).download(f"/data/{nome}.json", overwrite=True)
+            with open(p) as f:
+                return json.load(f)
+
+        liste = {s: {t: lista(f"autoencoder_2D_{s}_{t}_{job}") for t in ("trainIdsList", "testIdsList")}
+                 for s, job in (("SAR", split_ae_sar), ("OPT", split_ae_opt))}
+
+        # i due autoencoder devono avere lo stesso split
+        for t in ("trainIdsList", "testIdsList"):
+            if not set(liste["SAR"][t]) == set(liste["OPT"][t]):
+                raise Exception(f"{t}: liste diverse tra autoencoder SAR ({split_ae_sar}) e OPT ({split_ae_opt})")
+        ae_train, ae_test = liste["SAR"]["trainIdsList"], liste["SAR"]["testIdsList"]
+
+        if set(ae_train) & set(ae_test):
+            raise Exception("serie in comune tra train e val degli autoencoder")
+        if not set(ae_train) | set(ae_test) <= set(train_data_IDS):
+            raise Exception("serie dello split degli autoencoder non presenti nel dataset")
+
+        # confronto con lo split calcolato qui da split_mode: avvisa se sono diversi
+        if not (set(ae_train) == set(train_ids) and set(ae_test) == set(test_ids)):
+            print(f"ATTENZIONE -> lo split '{split_mode}' calcolato qui è diverso da quello degli autoencoder: "
+                  f"uso quello degli autoencoder", flush=True)
+        train_ids, test_ids = ae_train, ae_test
+        print(f"OK -> split dagli autoencoder: {len(train_ids)} train, {len(test_ids)} val", flush=True)
+
+    # salvataggio log liste train e test
+    with open(f'train_ids_{job_name}.json', 'w') as f:
+        json.dump(train_ids, f)
+    try:
+        project_work.log_artifact(name=f"moco_2D_trainIdsList_{job_name}", source=f'train_ids_{job_name}.json', kind='artifact')
+    except Exception as e:
+        print(f"EXC -> upload train_ids: {e}", flush=True)
+
+    with open(f'test_ids_{job_name}.json', 'w') as f:
+        json.dump(test_ids, f)
+    try:
+        project_work.log_artifact(name=f"moco_2D_testIdsList_{job_name}", source=f'test_ids_{job_name}.json', kind='artifact')
+    except Exception as e:
+        print(f"EXC -> upload test: {e}", flush=True)
+
+    # caricamento pesi encoders
+    try:
+        path_sar = project_work.get_artifact(weights_encoder_sar).download(f"{weights_encoder_sar}.pth")
+        path_opt = project_work.get_artifact(weights_encoder_opt).download(f"{weights_encoder_opt}.pth")
+
+        modelSAR = Singlemodal_CAE_2d(input_dim=n_channels1, output_dim=16, n_images=n_images1, n_head=8, d_k=8, ltae=False).to(device)
+        modelSAR.load_state_dict(torch.load(path_sar, map_location=device))
+
+        modelOPT = Singlemodal_CAE_2d(input_dim=n_channels2, output_dim=16, n_images=n_images2, n_head=8, d_k=8, ltae=False).to(device)
+        modelOPT.load_state_dict(torch.load(path_opt, map_location=device))
+        print(f"OK -> Pesi encoders caricati: {weights_encoder_sar}, {weights_encoder_opt}", "\n", flush=True)
+    except Exception as e:
+        print(f"EXC -> upload pesi encoders: {e}", "\n", flush=True)
+
+    # neg:
+    if coda_evento < 0:
+        raise Exception(f"coda_evento deve essere >= 0, non {coda_evento}")
+    evento_idx = None
+
+    if peso_stesso_evento != 1.0 or coda_evento > 0:
+        evento_idx = {e: n for n, e in enumerate(sorted({i.split("_")[0] for i in train_data_IDS}))}
+        print(f"OK -> eventi: {len(evento_idx)}, peso stesso evento {peso_stesso_evento}", flush=True)
+
+        if coda_evento > 0:
+            _, n_train_ev = np.unique([i.split("_")[0] for i in train_ids], return_counts=True)
+            print(f"OK -> coda per evento: {coda_evento} key | {len(n_train_ev)} eventi in train, "
+                  f"mediana {np.median(n_train_ev):.0f} serie per evento | "
+                  f"{int((n_train_ev <= coda_evento).sum())} eventi con coda mai piena", flush=True)
+
+    # TRAINING MOCO 2D
+
+    print("--- Training MoCo 2D ---")
+    model = MoCo2encoders_2d_ev(
+        base_encoder_q=modelOPT.encoder,
+        base_encoder_k=modelSAR.encoder,
+        dim=moco_dim, K=moco_k, m=moco_m, T=moco_t,
+        symmetric=symmetric, device=device,
+        hidden_channels_dim=hidden_channels_dim,
+        pool_grid=pool_grid,
+        simple_proj=simple_proj,
+        peso_stesso_evento=peso_stesso_evento,
+        n_eventi=len(evento_idx) if evento_idx is not None else 0,
+        coda_evento=coda_evento,
+    ).to(device)
+
+    results = {'lr': [], 'train_loss': [], 'val_loss': [], 'val_acc': []}         # VAL: due colonne in più
+    best_loss = float('inf')
+    epochs_no_improve = 0
+
+    # variabili per caricamento pesi
+    start_epoch = 1
+    queue_restored = False
+
+    if init_from:
+        p = project_work.get_artifact(init_from).download(f"/data/{init_from}.pth", overwrite=True)
+        state_dict = torch.load(p, map_location=device)
+        mancanti, inattesi = model.load_state_dict(state_dict, strict=False)
+        print(f"non caricati: {mancanti}", flush=True)
+        print(f"inattesi: {inattesi}", flush=True)
+
+        # ammessi: chiavi nuove della classe (coda e centri) e coda vecchia della v5
+        nuove_ammesse = ("queue2", "queue2_ptr", "center_q", "center_k", "queue_evento", "queue_ev", "queue_ev_ptr", "queue_ev_serie")
+        vecchie_ammesse = ("queue", "queue_ptr")
+        if any(k not in nuove_ammesse for k in mancanti) or any(k not in vecchie_ammesse for k in inattesi):
+            raise ValueError(f"i pesi di {init_from} non corrispondono alla classe {type(model).__name__}")
+        queue_restored = True
+        print(f"OK -> pesi iniziali caricati da {init_from}", "\n", flush=True)
+
+    # resume = True -> carico pesi vecchi di moco e coda già inzializzata
+    if resume:
+        try:
+            if weights_version:
+                art_w = dh.get_artifact(f"moco_2D_weights_{job_name}", project="floods", entity_id=weights_version)
+            else:
+                art_w = project_work.get_artifact(f"moco_2D_weights_{job_name}")
+            w_path = art_w.download("/data", overwrite=True)
+            state_dict = torch.load(w_path, map_location=device)
+            model.load_state_dict(state_dict)
+            queue_restored = True
+            print(f"OK -> pesi MoCo caricati (versione {weights_version or 'ultima'})", flush=True)
+        except Exception as e:
+            print(f"EXC -> resume: pesi MoCo non caricati: {e}", flush=True)
+            raise
+
+        try:
+            if metrics_version:
+                art_m = dh.get_artifact(f"moco_2D_metrics_{job_name}", project="floods", entity_id=metrics_version)
+            else:
+                art_m = project_work.get_artifact(f"moco_2D_metrics_{job_name}")
+            m_path = art_m.download("/data", overwrite=True)
+            prev_df = pd.read_csv(m_path)
+
+            # VAL: metriche vecchie senza colonne di validazione -> NaN per quelle epoche
+            for col in ('val_loss', 'val_acc'):
+                if col not in prev_df.columns:
+                    prev_df[col] = float('nan')
+            results = {col: prev_df[col].tolist() for col in results}
+
+            start_epoch = len(prev_df) + 1
+            col_best = 'val_loss' if select_on == "val" else 'train_loss'                # VAL
+            valid_losses = prev_df[col_best].iloc[1:].dropna()
+            best_loss = valid_losses.min() if len(valid_losses) > 0 else float('inf')
+
+            print(f"OK -> metriche MoCo caricate (versione {metrics_version or 'ultima'}): "
+                  f"{len(prev_df)} epoche, best {col_best}={best_loss}", flush=True)
+        except Exception as e:
+            print(f"EXC -> resume: metriche MoCo non caricate: {e}", flush=True)
+            raise
+
+    # VAL: feature degli encoder sulle serie di validazione, calcolate una volta sola
+    # (encoder congelati e in eval -> non cambiano tra le epoche), dopo init_from/resume
+    try:
+        val_dataset = MoCo2encodersLoader(
+            listIDs=test_ids,
+            sar_map=sar_zip_map,
+            opt_map=opt_zip_map,
+            transform=None,
+            patch_size=patch_size,
+            n_images1=n_images1, n_channels1=n_channels1,
+            n_images2=n_images2, n_channels2=n_channels2,
+        )
+        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
+                                num_workers=workers, pin_memory=True, drop_last=False)
+        val_f_q, val_f_k = feature_encoder(model.encoder_q, model.encoder_k, val_loader, device)
+        if not len(val_f_q) == len(test_ids):
+            raise Exception(f"feature di validazione: {len(val_f_q)} serie, test_ids ne ha {len(test_ids)}")
+
+        val_n_neg = val_neg or moco_k
+        if val_n_neg >= len(test_ids):
+            print(f"ATTENZIONE -> val_neg {val_n_neg} >= serie di validazione ({len(test_ids)}): "
+                  f"uso {len(test_ids) - 1} negativi, val_loss non sulla stessa scala della train_loss", flush=True)
+            val_n_neg = len(test_ids) - 1
+        print(f"OK -> validazione: {len(test_ids)} serie, {val_n_neg} negativi, {val_rip} permutazioni", "\n", flush=True)
+    except Exception as e:
+        print(f"EXC -> preparazione validazione: {e}", flush=True)
+        raise
+
+    optimizer = torch.optim.SGD(model.parameters(), lr, momentum=momentum, weight_decay=weight_decay)
+    scaler = torch.cuda.amp.GradScaler()
+
+    # prima epoca loss molto bassa perche coda inizializzata casualmente
+    # lr parte da 0 e poi si stabilizza al valore fissato
+    # con batch size = 16 e coda (moco_k) = 4096, la coda si riempie con 256 batch
+    # una epoca contiene 1243 batch
+
+    epoch_lenght = None
+    steps_total = None
+    base_lr = lr
+    batch_step = 0
+
+    target_epoch = start_epoch + epochs - 1
+
+    try:
+        train_dataset = MoCo2encodersLoader(
+            listIDs=train_ids,
+            sar_map=sar_zip_map,
+            opt_map=opt_zip_map,
+            transform=None,
+            patch_size=patch_size,
+            n_images1=n_images1, n_channels1=n_channels1,
+            n_images2=n_images2, n_channels2=n_channels2,
+            evento_idx=evento_idx,
+        )
+    except Exception as e:
+        print(f"EXC -> MoCo2encodersLoader: {e}", flush=True)
+
+    if evento_idx is not None and not len(train_dataset[0]) == 4:
+        raise Exception("il loader di train deve restituire (im_q, im_k, evento, indice)")    
+
+    try:
+        train_loader = DataLoader(
+            train_dataset, batch_size=batch_size, shuffle=True,
+            num_workers=workers, pin_memory=True, drop_last=True,
+        )
+        # quanti batch stanno in un epoca, per Standard e barch size 16 = 1243
+        # quanti run farebbero se tutte le epoche vengono eseguite, no early stopping
+        epoch_lenght = len(train_loader) if not queue_restored else None
+        steps_total = (target_epoch - start_epoch + 1) * len(train_loader)
+
+    except Exception as e:
+        print(f"EXC -> DataLoader: {e}", flush=True)
+
+    # libreria time utilizzata per debug, tempo training
+    try:
+        for epoch in range(start_epoch, target_epoch + 1):
+            model.train()
+            model.encoder_q.eval()
+            model.encoder_k.eval()
+
+            total_loss, total_num, train_bar = 0.0, 0, tqdm(train_loader)
+
+            if time_debug:
+                t_prev = time.time()
+
+            for batch in train_bar:
+
+                if evento_idx is not None:
+                    im_q, im_k, ev, idx = batch
+                    ev = ev.to(device, non_blocking=True)
+                    idx = idx.to(device, non_blocking=True)
+                else:
+                    im_q, im_k = batch
+                    ev, idx = None, None
+
+                # lr sale da 0 a lr incrementalmente ad ogni batch della prima epoca
+                # quindi da 0 a 1243, da 1244 lr diventa il paramentro passato nel notebook
+                # cosine = True, dopo 1244 lr scende a coseno da lr a lr_min
+                # cosine = False, lr rimane parametro passato al notebook
+
+                if epoch_lenght is not None and batch_step < epoch_lenght:
+                    batch_lr = base_lr * (batch_step + 1) / epoch_lenght
+                    for pg in optimizer.param_groups:
+                        pg['lr'] = batch_lr
+                elif cosine and steps_total is not None:
+                    w = epoch_lenght or 0
+                    progress = (batch_step - w) / max(1, steps_total - w)
+                    batch_lr = lr_min + 0.5 * (base_lr - lr_min) * (1 + math.cos(math.pi * progress))
+                    for pg in optimizer.param_groups:
+                        pg['lr'] = batch_lr
+                batch_step += 1
+
+                if time_debug:
+                    torch.cuda.synchronize()
+                    t_data = time.time()
+
+                im_q = im_q.to(non_blocking=True, device=device)
+                im_k = im_k.to(non_blocking=True, device=device)
+
+                if time_debug:
+                    torch.cuda.synchronize()
+                    t_transfer = time.time()
+
+                with torch.cuda.amp.autocast():
+                    loss = model(im_q, im_k, ev=ev, idx=idx)                          # NEG: passa l'evento al modello
+
+                if time_debug:
+                    torch.cuda.synchronize()
+                    t_forward = time.time()
+
+                optimizer.zero_grad()
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+
+                if time_debug:
+                    torch.cuda.synchronize()
+                    t_backward = time.time()
+                    print(f"data: {t_data-t_prev:.3f}s | transfer: {t_transfer-t_data:.3f}s | "
+                        f"forward: {t_forward-t_transfer:.3f}s | backward: {t_backward-t_forward:.3f}s", flush=True)
+                    t_prev = time.time()
+
+                total_num += batch_size
+                total_loss += loss.item() * batch_size
+                train_bar.set_description(f'MoCo Epoch: [{epoch}/{target_epoch}], Loss: {loss.item():.4f}')
+
+            epoch_loss = total_loss / total_num
+
+            # VAL: testa attuale in eval sulle feature di validazione, niente coda né momentum update
+            val = valuta_feature(model, val_f_q, val_f_k, val_n_neg, val_rip, val_batch_size, device)
+            print(f"epoch {epoch}: train_loss {epoch_loss:.4f} | val_loss {val['loss']:.4f} | "
+                  f"val_acc {val['acc']:.3f}", flush=True)
+
+            results['lr'].append(optimizer.param_groups[0]['lr'])
+            results['train_loss'].append(epoch_loss)
+            results['val_loss'].append(val['loss'])                                    # VAL
+            results['val_acc'].append(val['acc'])                                      # VAL
+
+            # VAL: metrica che decide pesi migliori ed early stopping
+            metric = val['loss'] if select_on == "val" else epoch_loss
+
+            # salva metriche ad ogni epoca
+            pd.DataFrame(results).to_csv(f'moco_2D_log_{job_name}.csv', index_label='epoch')
+
+            # refresh token e progetto
+            try:
+                dh.refresh_token()
+                print("OK -> refresh token", flush=True)
+            except Exception as e:
+                print(f"EXC -> refresh token: {e}", flush=True)
+
+            try:
+                project_work = dh.get_project("floods")
+                print("OK -> get project\n", flush=True)
+            except Exception as e:
+                print(f"EXC -> get project: {e}", "\n", flush=True)
+
+            try:
+                project_work.log_artifact(name=f"moco_2D_metrics_{job_name}", source=f'moco_2D_log_{job_name}.csv', kind='artifact')
+                print(f"OK -> metriche MoCo salvate", flush=True)
+            except Exception as e:
+                print(f"EXC -> upload metriche MoCo: {e}", flush=True)
+
+            if save_every > 0 and epoch % save_every == 0:
+                torch.save(model.state_dict(), f'moco_2D_model_ep{epoch}_{job_name}.pth')
+                try:
+                    project_work.log_artifact(name=f"moco_2D_weights_{job_name}_ep{epoch}",
+                                              source=f'moco_2D_model_ep{epoch}_{job_name}.pth', kind='artifact')
+                    print(f"OK -> pesi epoca {epoch} salvati", flush=True)
+                except Exception as e:
+                    print(f"EXC -> upload pesi epoca {epoch}: {e}", flush=True)
+
+            # skip first epoch for patience
+            # VAL: serve solo per la train_loss (falsata dalla coda casuale), la val_loss non usa la coda
+            skip_patience_epoch = (epoch == start_epoch) and (not queue_restored) and select_on == "train"
+
+            if skip_patience_epoch:
+                torch.save(model.state_dict(), f'moco_2D_model_best_{job_name}.pth')
+                print(f"skip patience epoch {epoch}", flush=True)
+                print(f"loss skipped epoch {epoch}: {best_loss}", flush=True)
+
+                try:
+                    project_work.log_artifact(name=f"moco_2D_weights_{job_name}", source=f'moco_2D_model_best_{job_name}.pth', kind='artifact')
+                    print(f"OK -> pesi salvati\n", flush=True)
+                except Exception as e:
+                    print(f"EXC -> upload pesi MoCo: {e}", "\n", flush=True)
+
+            elif metric < best_loss - min_delta:                                       # VAL: metric al posto di epoch_loss
+                torch.save(model.state_dict(), f'moco_2D_model_best_{job_name}.pth')
+                best_loss = metric
+                epochs_no_improve = 0
+                print(f"best {select_on} loss epoch {epoch} (new): {best_loss}", flush=True)
+
+                try:
+                    project_work.log_artifact(name=f"moco_2D_weights_{job_name}", source=f'moco_2D_model_best_{job_name}.pth', kind='artifact')
+                    print(f"OK -> pesi salvati", flush=True)
+                except Exception as e:
+                    print(f"EXC -> upload pesi MoCo: {e}", flush=True)
+
+            else:
+                epochs_no_improve += 1
+                print(f"{select_on} loss epoch {epoch} : {metric}", flush=True)
+                print(f"best {select_on} loss epoch {epoch} (old): {best_loss}", flush=True)
+
+                if epochs_no_improve >= patience:
+                    print(f"Early Stopping MoCo: epoch {epoch} -> best {select_on} loss: {best_loss}", "\n", flush=True)
+                    break
+
+    except Exception as e:
+        print(f"EXC -> training MoCo: {e}", "\n", flush=True)
+
+    print(f"OK -> Terminato training MoCo, best {select_on} LOSS (InfoNCE): {best_loss}", "\n", flush=True)
+
+    return "TERMINATO -> training moco 2D"    
