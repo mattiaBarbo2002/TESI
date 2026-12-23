@@ -279,7 +279,8 @@ def processa_singola_serie(riga, genera_png, riga_num):
         path_zip_opt = None
         nome_out_opt = f"{nome_serie}_OPT_t{step}"
         id_opt = str(riga.get(f'ID_{step}_OPT', '')).strip()
-        
+
+        # 2, 3, 8, 11, 12
         if id_opt and id_opt != 'nan' and id_opt != 'NaN':
             s2_img = ee.Image(id_opt).select(['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B11', 'B12'])
             path_zip_opt = scarica_geotiff(s2_img, bbox_comune, epsg_comune, nome_out_opt, S2_FOLDER)

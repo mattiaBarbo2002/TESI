@@ -5,6 +5,7 @@ data/
 *.tif
 *.tiff
 *.zip
+*.npz
 
 # Ignora i file di sistema Python
 __pycache__/

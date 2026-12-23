@@ -1,0 +1,151 @@
+{
+ "versioni": {
+  "encoder": "net_v5_val_geo_v3",
+  "moco": "net_v5_val_geo_v3_unfreeze"
+ },
+ "seed": 0,
+ "metodi": {
+  "migliore + migliore": {
+   "encoder": {
+    "nome": "late pesata | 16x16 std_canale knn k10",
+    "parti": [
+     [
+      "encoder_fine__g16__OPT__std_canale__knn__k10",
+      0.05
+     ],
+     [
+      "encoder_fine__g16__SAR__std_canale__knn__k10",
+      0.95
+     ]
+    ]
+   },
+   "moco": {
+    "nome": "late pesata | 1x1 cos knn k5",
+    "parti": [
+     [
+      "pre_proj__g1__OPT__cos__knn__k5",
+      0.2
+     ],
+     [
+      "pre_proj__g1__SAR__cos__knn__k5",
+      0.8
+     ]
+    ]
+   },
+   "w_encoder": 0.8,
+   "AUROC_kfold": 0.8758608102798462
+  },
+  "encoder migliore + moco che lo completa": {
+   "encoder": {
+    "nome": "late pesata | 16x16 std_canale knn k10",
+    "parti": [
+     [
+      "encoder_fine__g16__OPT__std_canale__knn__k10",
+      0.05
+     ],
+     [
+      "encoder_fine__g16__SAR__std_canale__knn__k10",
+      0.95
+     ]
+    ]
+   },
+   "moco": {
+    "nome": "late 50/50 | 1x1 cos_centrato knn k20",
+    "parti": [
+     [
+      "pre_proj__g1__OPT__cos_centrato__knn__k20",
+      0.5
+     ],
+     [
+      "pre_proj__g1__SAR__cos_centrato__knn__k20",
+      0.5
+     ]
+    ]
+   },
+   "w_encoder": 0.7,
+   "AUROC_kfold": 0.8856827020645142
+  },
+  "moco migliore + encoder che lo completa": {
+   "encoder": {
+    "nome": "SAR | 16x16 std_canale knn_rel k20",
+    "parti": [
+     [
+      "encoder_fine__g16__SAR__std_canale__knn_rel__k20",
+      1.0
+     ]
+    ]
+   },
+   "moco": {
+    "nome": "late pesata | 1x1 cos knn k5",
+    "parti": [
+     [
+      "pre_proj__g1__OPT__cos__knn__k5",
+      0.2
+     ],
+     [
+      "pre_proj__g1__SAR__cos__knn__k5",
+      0.8
+     ]
+    ]
+   },
+   "w_encoder": 0.7,
+   "AUROC_kfold": 0.8766446709632874
+  },
+  "tabella encoder x tutti i moco": {
+   "encoder": {
+    "nome": "SAR | 16x16 std_canale knn k10",
+    "parti": [
+     [
+      "encoder_fine__g16__SAR__std_canale__knn__k10",
+      1.0
+     ]
+    ]
+   },
+   "moco": {
+    "nome": "late 50/50 | 1x1 cos_std knn k20",
+    "parti": [
+     [
+      "pre_proj__g1__OPT__cos_std__knn__k20",
+      0.5
+     ],
+     [
+      "pre_proj__g1__SAR__cos_std__knn__k20",
+      0.5
+     ]
+    ]
+   },
+   "w_encoder": 0.7,
+   "AUROC_kfold": 0.8840763568878174
+  },
+  "tabella moco x tutti gli encoder": {
+   "encoder": {
+    "nome": "late pesata | 16x16 std_canale knn k10",
+    "parti": [
+     [
+      "encoder_fine__g16__OPT__std_canale__knn__k10",
+      0.05
+     ],
+     [
+      "encoder_fine__g16__SAR__std_canale__knn__k10",
+      0.95
+     ]
+    ]
+   },
+   "moco": {
+    "nome": "late 50/50 | 1x1 cos knn k10",
+    "parti": [
+     [
+      "pre_proj__g1__OPT__cos__knn__k10",
+      0.5
+     ],
+     [
+      "pre_proj__g1__SAR__cos__knn__k10",
+      0.5
+     ]
+    ]
+   },
+   "w_encoder": 0.8,
+   "AUROC_kfold": 0.8760877847671509
+  }
+ }
+}

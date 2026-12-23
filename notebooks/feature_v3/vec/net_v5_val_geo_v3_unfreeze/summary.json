@@ -1,7 +1,7 @@
 {
-  "job_name": "net_v5_val_geo_v3",
+  "job_name": "net_v5_val_geo_v3_unfreeze",
   "metodo": "solo_embedding",
-  "moco_version": "net_v5_val_geo_v3",
+  "moco_version": "net_v5_val_geo_v3_unfreeze",
   "dataset_anomalies": "Floods_Anomalies_v6_crop_norm",
   "fit_on_train": true,
   "weights_version": "ultima",
@@ -12,7 +12,8 @@
     "encoder",
     "encoder_fine",
     "pre_proj",
-    "pre_proj_fine"
+    "pre_proj_fine",
+    "post_proj"
   ],
   "centri_salvati": false,
   "n_fit": 19140,

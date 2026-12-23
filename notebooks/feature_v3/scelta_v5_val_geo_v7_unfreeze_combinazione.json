@@ -1,0 +1,254 @@
+{
+  "versioni": {
+    "encoder_fine": "net_v5_val_geo_v3",
+    "pre_proj": "net_v5_val_geo_v7_unfreeze"
+  },
+  "scelte_lette": [
+    "./scelta_v5_val_geo_v3_encoder_fine.json",
+    "./scelta_v5_val_geo_v7_unfreeze_pre_proj.json"
+  ],
+  "seed": 0,
+  "parametri": {
+    "soglia_doppioni": 0.95,
+    "guadagno_min": 0.002,
+    "p_min": 0.9,
+    "p_eq": 0.1,
+    "regole": [
+      "media",
+      "media_z",
+      "gls",
+      "fisher"
+    ]
+  },
+  "tenuti": [
+    "encoder_fine SAR",
+    "encoder_fine OPT+SAR",
+    "pre_proj SAR",
+    "pre_proj OPT+SAR",
+    "encoder_fine OPT",
+    "pre_proj OPT",
+    "encoder_fine late OPT+SAR",
+    "pre_proj late OPT+SAR"
+  ],
+  "rappresentanti": {
+    "encoder_fine OPT": {
+      "punto": "encoder_fine",
+      "versione": "net_v5_val_geo_v3",
+      "score": "g1 lw knn k10",
+      "chiave": "encoder_fine__g1__OPT__lw__knn__k10",
+      "job": "punteggi_knn_v5_val_geo_v3_encoder_fine_g1",
+      "AUROC A": 0.7804346901290732,
+      "late": false
+    },
+    "encoder_fine SAR": {
+      "punto": "encoder_fine",
+      "versione": "net_v5_val_geo_v3",
+      "score": "g16 std knn k5",
+      "chiave": "encoder_fine__g16__SAR__std__knn__k5",
+      "job": "punteggi_knn_v5_val_geo_v3_encoder_fine_g16",
+      "AUROC A": 0.8675497600208198,
+      "late": false
+    },
+    "encoder_fine OPT+SAR": {
+      "punto": "encoder_fine",
+      "versione": "net_v5_val_geo_v3",
+      "score": "g4 pca 80% knn_rel k20",
+      "chiave": "encoder_fine__g4__OPT+SAR__pca55__knn_rel__k20",
+      "job": "punteggi_knn_v5_val_geo_v3_encoder_fine_g4",
+      "AUROC A": 0.8477014298655215,
+      "late": false
+    },
+    "encoder_fine late OPT+SAR": {
+      "punto": "encoder_fine",
+      "versione": "net_v5_val_geo_v3",
+      "score": "g1 lw knn k5 \u00d70.25 + g16 std knn k5 \u00d70.75",
+      "chiave": "late|encoder_fine__g1__OPT__lw__knn__k5|encoder_fine__g16__SAR__std__knn__k5|w0.25",
+      "job": "punteggi_knn_v5_val_geo_v3_encoder_fine_g1",
+      "job_SAR": "punteggi_knn_v5_val_geo_v3_encoder_fine_g16",
+      "AUROC A": 0.8771026330145288,
+      "late": true
+    },
+    "pre_proj OPT": {
+      "punto": "pre_proj",
+      "versione": "net_v5_val_geo_v7_unfreeze",
+      "score": "g1 pca 80% knn k1",
+      "chiave": "pre_proj__g1__OPT__pca35__knn__k1",
+      "job": "punteggi_knn_v5_val_geo_v7_unfreeze_pre_proj_g1",
+      "AUROC A": 0.7597899744255765,
+      "late": false
+    },
+    "pre_proj SAR": {
+      "punto": "pre_proj",
+      "versione": "net_v5_val_geo_v7_unfreeze",
+      "score": "g4 euc knn k1",
+      "chiave": "pre_proj__g4__SAR__euc__knn__k1",
+      "job": "punteggi_knn_v5_val_geo_v7_unfreeze_pre_proj_g4",
+      "AUROC A": 0.8111171168465886,
+      "late": false
+    },
+    "pre_proj OPT+SAR": {
+      "punto": "pre_proj",
+      "versione": "net_v5_val_geo_v7_unfreeze",
+      "score": "g2 euc knn_rel k20",
+      "chiave": "pre_proj__g2__OPT+SAR__euc__knn_rel__k20",
+      "job": "punteggi_knn_v5_val_geo_v7_unfreeze_pre_proj_g2",
+      "AUROC A": 0.7898568132566601,
+      "late": false
+    },
+    "pre_proj late OPT+SAR": {
+      "punto": "pre_proj",
+      "versione": "net_v5_val_geo_v7_unfreeze",
+      "score": "g1 pca 80% knn k1 \u00d70.30 + g4 euc knn_rel k20 \u00d70.70",
+      "chiave": "late|pre_proj__g1__OPT__pca35__knn__k1|pre_proj__g4__SAR__euc__knn_rel__k20|w0.30",
+      "job": "punteggi_knn_v5_val_geo_v7_unfreeze_pre_proj_g1",
+      "job_SAR": "punteggi_knn_v5_val_geo_v7_unfreeze_pre_proj_g4",
+      "AUROC A": 0.8262803477320841,
+      "late": true
+    }
+  },
+  "candidate": {
+    "c1 media": {
+      "componenti": [
+        "encoder_fine late OPT+SAR"
+      ],
+      "regola": "media"
+    },
+    "c2 media": {
+      "componenti": [
+        "encoder_fine late OPT+SAR",
+        "pre_proj late OPT+SAR"
+      ],
+      "regola": "media"
+    },
+    "c2 media_z": {
+      "componenti": [
+        "encoder_fine late OPT+SAR",
+        "pre_proj late OPT+SAR"
+      ],
+      "regola": "media_z"
+    },
+    "c2 gls": {
+      "componenti": [
+        "encoder_fine late OPT+SAR",
+        "pre_proj late OPT+SAR"
+      ],
+      "regola": "gls"
+    },
+    "c2 fisher": {
+      "componenti": [
+        "encoder_fine late OPT+SAR",
+        "pre_proj late OPT+SAR"
+      ],
+      "regola": "fisher"
+    },
+    "c3 media": {
+      "componenti": [
+        "encoder_fine late OPT+SAR",
+        "pre_proj OPT+SAR"
+      ],
+      "regola": "media"
+    },
+    "c3 media_z": {
+      "componenti": [
+        "encoder_fine late OPT+SAR",
+        "pre_proj OPT+SAR"
+      ],
+      "regola": "media_z"
+    },
+    "c3 gls": {
+      "componenti": [
+        "encoder_fine late OPT+SAR",
+        "pre_proj OPT+SAR"
+      ],
+      "regola": "gls"
+    },
+    "c3 fisher": {
+      "componenti": [
+        "encoder_fine late OPT+SAR",
+        "pre_proj OPT+SAR"
+      ],
+      "regola": "fisher"
+    }
+  },
+  "scelta": "c3 fisher",
+  "combinazione": {
+    "componenti": [
+      "encoder_fine late OPT+SAR",
+      "pre_proj OPT+SAR"
+    ],
+    "regola": "fisher",
+    "pesi": {
+      "encoder_fine late OPT+SAR": 0.7332518720175837,
+      "pre_proj OPT+SAR": 0.2667481279824164
+    },
+    "percentile_su": "thr riferimento (IDX_RIF)"
+  },
+  "verifica_B": {
+    "c1 media": {
+      "AUROC A": 0.8771,
+      "AUROC B": 0.8781
+    },
+    "c2 media": {
+      "AUROC A": 0.8747,
+      "AUROC B": 0.8751
+    },
+    "c2 media_z": {
+      "AUROC A": 0.8761,
+      "AUROC B": 0.8771
+    },
+    "c2 gls": {
+      "AUROC A": 0.8761,
+      "AUROC B": 0.8771
+    },
+    "c2 fisher": {
+      "AUROC A": 0.8806,
+      "AUROC B": 0.8812
+    },
+    "c3 media": {
+      "AUROC A": 0.8672,
+      "AUROC B": 0.8639
+    },
+    "c3 media_z": {
+      "AUROC A": 0.8717,
+      "AUROC B": 0.8724
+    },
+    "c3 gls": {
+      "AUROC A": 0.8717,
+      "AUROC B": 0.8724
+    },
+    "c3 fisher": {
+      "AUROC A": 0.8813,
+      "AUROC B": 0.882
+    }
+  },
+  "altri_pesi": {
+    "media_z": {
+      "encoder_fine late OPT+SAR": 0.5,
+      "pre_proj OPT+SAR": 0.5
+    },
+    "gls": {
+      "encoder_fine late OPT+SAR": 0.500021709712483,
+      "pre_proj OPT+SAR": 0.49997829028751684
+    },
+    "fisher": {
+      "encoder_fine late OPT+SAR": 0.7332518720175837,
+      "pre_proj OPT+SAR": 0.2667481279824164
+    },
+    "griglia (su A)": {
+      "encoder_fine late OPT+SAR": 0.75,
+      "pre_proj OPT+SAR": 0.25
+    },
+    "logistica (su A)": {
+      "encoder_fine late OPT+SAR": 0.7740108516924643,
+      "pre_proj OPT+SAR": 0.22598914830753566
+    }
+  },
+  "soglie": {
+    "FA 5%": 1.428092,
+    "FA 10%": 1.136127,
+    "FA 15%": 0.911988,
+    "FA 20%": 0.717893,
+    "FA 25%": 0.558815,
+    "FA 30%": 0.404945
+  }
+}

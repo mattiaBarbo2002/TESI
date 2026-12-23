@@ -118,15 +118,21 @@ class LTAE2d(nn.Module):
         if self.inconv is not None:
             out = self.inconv(out.permute(0, 2, 1)).permute(0, 2, 1)
 
+        #if self.positional_encoder is not None:
+        #    bp = (
+        #        batch_positions.unsqueeze(-1)
+        #        .repeat((1, 1, h))
+        #        .unsqueeze(-1)
+        #        .repeat((1, 1, 1, w))
+        #    )  # BxTxHxW
+        #    bp = bp.permute(0, 2, 3, 1).contiguous().view(sz_b * h * w, seq_len)
+        #    out = out + self.positional_encoder(bp)
+
         if self.positional_encoder is not None:
-            bp = (
-                batch_positions.unsqueeze(-1)
-                .repeat((1, 1, h))
-                .unsqueeze(-1)
-                .repeat((1, 1, 1, w))
-            )  # BxTxHxW
-            bp = bp.permute(0, 2, 3, 1).contiguous().view(sz_b * h * w, seq_len)
-            out = out + self.positional_encoder(bp)
+            pe = self.positional_encoder(batch_positions.float())              # (B, T, d_model): una volta per serie
+            out = out.view(sz_b, h * w, seq_len, -1) + pe[:, None, :, :]       # stesso encoding per tutti i pixel
+            out = out.view(sz_b * h * w, seq_len, -1)
+   
 
         out, attn = self.attention_heads(out, pad_mask=pad_mask)
 
@@ -209,9 +215,9 @@ class MultiHeadAttention(nn.Module):
         d_k, d_in, n_head = self.d_k, self.d_in, self.n_head
         sz_b, seq_len, _ = v.size()
 
-        q = torch.stack([self.Q for _ in range(sz_b)], dim=1).view(
-            -1, d_k
-        )  # (n*b) x d_k
+
+        # q = torch.stack([self.Q for _ in range(sz_b)], dim=1).view(-1, d_k)  # (n*b) x d_k
+        q = self.Q.unsqueeze(1).expand(n_head, sz_b, d_k).reshape(-1, d_k)   # (n*b) x d_k, come prima ma senza ciclo Python
 
         k = self.fc1_k(v).view(sz_b, seq_len, n_head, d_k)
         k = k.permute(2, 0, 1, 3).contiguous().view(-1, seq_len, d_k)  # (n*b) x lk x dk

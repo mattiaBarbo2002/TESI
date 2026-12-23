@@ -41,6 +41,7 @@ from floodlib.builder import MoCo2encoders_attn
 from floodlib.builder import MoCo2encoders_Bot
 from floodlib.builder import MoCo2encoders_ms
 from floodlib.builder import MoCo2encoders_ms_pre
+from floodlib.builder import MoCo2encoders_2d_ev
 
 from floodlib.mocoDense import MoCo2encoders_dense 
 
@@ -4754,6 +4755,7 @@ def estrai_vettori_2(
 
 
     peso_stesso_evento: float = 1.0,
+    coda_evento: int = 0,
 ):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print('Using device:', device, "\n", flush=True)
@@ -4835,13 +4837,24 @@ def estrai_vettori_2(
                 ).to(device)
                 w_path = scarica_pesi(f"moco_2D_weights_{moco_version}")
             elif moco_ev:
+                w_path = scarica_pesi(f"moco_2D_weights_{moco_version}")
+                ck_ev = torch.load(w_path, map_location=device)
+                sd_ev = ck_ev['model'] if isinstance(ck_ev, dict) and 'model' in ck_ev else ck_ev
+
+                if "queue_ev" in sd_ev:
+                    n_eventi, _, coda_ev = sd_ev["queue_ev"].shape
+                else:
+                    n_eventi, coda_ev = 0, 0
+                K_ev = sd_ev["queue"].shape[1]
+                print(f"code dai pesi: K {K_ev}, n_eventi {n_eventi}, coda_evento {coda_ev}", flush=True)
+
                 model = MoCo2encoders_2d_ev(
                     base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,
-                    dim=moco_dim, K=moco_k, m=moco_m, T=moco_t, symmetric=False, device=device,
+                    dim=moco_dim, K=int(K_ev), m=moco_m, T=moco_t, symmetric=False, device=device,
                     hidden_channels_dim=hidden_channels_dim, simple_proj=simple_proj, pool_grid=pool_grid,
-                    peso_stesso_evento=peso_stesso_evento,
+                    n_eventi=int(n_eventi), coda_evento=int(coda_ev),
                 ).to(device)
-                w_path = scarica_pesi(f"moco_2D_weights_{moco_version}")
+                del ck_ev, sd_ev
             else:
                 model = MoCo2encoders_2d(
                     base_encoder_q=encoderOPT.encoder, base_encoder_k=encoderSAR.encoder,

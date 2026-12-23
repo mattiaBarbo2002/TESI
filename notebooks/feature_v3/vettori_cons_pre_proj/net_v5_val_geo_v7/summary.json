@@ -1,0 +1,23 @@
+{
+  "job_name": "net_v5_val_geo_v7",
+  "metodo": "solo_embedding",
+  "moco_version": "net_v5_val_geo_v7",
+  "dataset_anomalies": "Floods_Anomalies_v6_crop_norm",
+  "fit_on_train": true,
+  "weights_version": "ultima",
+  "pool_grid": 4,
+  "pool_fine": 16,
+  "pool_fine_pre": 8,
+  "punti": [
+    "encoder",
+    "encoder_fine",
+    "pre_proj",
+    "pre_proj_fine",
+    "post_proj"
+  ],
+  "centri_salvati": false,
+  "n_fit": 19140,
+  "n_thr": 3172,
+  "n_normali": 1789,
+  "n_anomale": 1789
+}

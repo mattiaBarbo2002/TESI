@@ -226,6 +226,58 @@ class CBAM(nn.Module):
         return Mf2
 
 
+class ltaeCBAM(nn.Module):
+    def __init__(self, in_channel, reduction_ratio, dilation=1):
+        super(ltaeCBAM, self).__init__()
+        self.in_channel = in_channel                        # numero di istanti della serie completa (n_images)
+        self.hid_channel = in_channel // reduction_ratio
+        self.dilation = dilation
+
+        self.globalAvgPool = nn.AdaptiveAvgPool3d(1)
+        self.globalMaxPool = nn.AdaptiveMaxPool3d(1)
+
+        self.mlp = nn.Sequential(
+            nn.Linear(in_features=in_channel, out_features=self.hid_channel),
+            nn.ReLU(),
+            nn.Linear(in_features=self.hid_channel, out_features=in_channel)
+        )
+
+        self.relu = nn.ReLU(inplace=True)
+        self.sigmoid = nn.Sigmoid()
+        self.conv1 = nn.Conv2d(2, 1, kernel_size=(7, 7), stride=1, padding=3, dilation=self.dilation, bias=False)
+
+    # MAE: descrittore (B, T presenti) -> (B, n_images), ogni istante alla sua posizione reale;
+    # posizioni mancanti = media degli istanti presenti (valore neutro, entra solo nel piccolo MLP)
+    def _a_posizioni_reali(self, d, t_idx):
+        if t_idx is None:
+            return d
+        pieno = d.mean(dim=1, keepdim=True).expand(d.size(0), self.in_channel).clone()
+        pieno.scatter_(1, t_idx, d)
+        return pieno
+
+    def forward(self, x, t_idx=None):
+        # t_idx: (B, T presenti) posizioni reali degli istanti; None = serie completa, comportamento di prima
+
+        # cosa guardare: un peso per istante
+        avgOut = self.globalAvgPool(torch.transpose(x, 1, 2)).view(x.size(0), -1)      # (B, T presenti)
+        maxOut = self.globalMaxPool(torch.transpose(x, 1, 2)).view(x.size(0), -1)
+        avgOut = self.mlp(self._a_posizioni_reali(avgOut, t_idx))                       # (B, n_images)
+        maxOut = self.mlp(self._a_posizioni_reali(maxOut, t_idx))
+        Mc = self.sigmoid(avgOut + maxOut)
+        if t_idx is not None:
+            Mc = Mc.gather(1, t_idx)                        # solo i pesi degli istanti presenti
+        Mc = Mc.view(Mc.size(0), 1, Mc.size(1), 1, 1)
+        Mf1 = Mc * x
+
+        # dove guardare: invariato, funziona con qualsiasi numero di istanti
+        maxOut = torch.amax(Mf1, (1, 2)).unsqueeze(1)
+        avgOut = torch.mean(Mf1, (1, 2)).unsqueeze(1)
+        Ms = torch.cat((maxOut, avgOut), dim=1)
+        Ms = self.sigmoid(self.conv1(Ms))
+        Ms = Ms.view(Ms.size(0), 1, 1, Ms.size(2), Ms.size(3))
+        return Ms * Mf1    
+
+
 class spatialCBAM(nn.Module):
     def __init__(self, in_channel, reduction_ratio=16, dilation=1):
         super(spatialCBAM, self).__init__()
@@ -683,6 +735,82 @@ class Singlemodal_Encoder_2d(nn.Module):
         return x
 
 
+class Singlemodal_Encoder_2d_ltae(nn.Module):
+    def __init__(self, input_dim=2, output_dim=16, n_images=4, n_head=8, d_k=8, ltae=False, canale_tempo=False):
+        super(Singlemodal_Encoder_2d_ltae, self).__init__()
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+        self.n_images = n_images
+        self.ltae = ltae
+        self.canale_tempo = canale_tempo                    # MAE: canale con la posizione temporale (serve alla ConvLSTM)
+
+        in_conv1 = input_dim + 1 if canale_tempo else input_dim
+        self.conv1 = nn.Sequential(
+            nn.Conv3d(in_conv1, 16, kernel_size=(1, 7, 7), padding='same', stride=(1, 1, 1)),
+            nn.BatchNorm3d(16),
+            nn.ReLU()
+        )
+
+        # stage 1-2: ridimensione spaziale H e W (256 -> 128 -> 64)
+        self.stage1 = nn.Sequential(ConvBlock(16, kernel_size=(1, 3, 3), filters=[16, 16, 64], strides=(1, 2, 2)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        self.stage2 = nn.Sequential(ConvBlock(64, kernel_size=(1, 3, 3), filters=[16, 16, 64], strides=(1, 2, 2)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+
+        # stage 3-6: dim spaziale rimane 64x64, i canali aumentano a 256
+        self.stage3 = nn.Sequential(ConvBlock(64, kernel_size=(1, 3, 3), filters=[32, 32, 128], strides=(1, 1, 1)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        self.stage4 = nn.Sequential(ConvBlock(128, kernel_size=(1, 3, 3), filters=[32, 32, 128], strides=(1, 1, 1)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        self.stage5 = nn.Sequential(ConvBlock(128, kernel_size=(1, 3, 3), filters=[64, 64, 256], strides=(1, 1, 1)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        self.stage6 = nn.Sequential(ConvBlock(256, kernel_size=(1, 3, 3), filters=[64, 64, 256], strides=(1, 1, 1)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+
+        # Ltae : attention e fusione 4 istanti, output canali = output_dim
+        if self.ltae:
+            self.temporal_attn = LTAE2d(
+                in_channels=256,
+                n_head=n_head,
+                d_k=d_k,
+                mlp=[256, output_dim],
+                d_model=256,
+                T=1000,
+                return_att=False,
+                positional_encoding=True,
+            )
+        else:
+            self.conv_lstm = ConvLSTM(input_dim=256, hidden_dim=output_dim, kernel_size=(3, 3),
+                                       num_layers=1, batch_first=True, bias=True, return_all_layers=False)
+
+    def forward(self, x, t_idx=None):
+        # t_idx: (B, T) posizioni reali degli istanti presenti; None = serie completa 0..T-1
+        B, C, T, H, W = x.shape
+        if t_idx is None:
+            t_idx = torch.arange(T, device=x.device).unsqueeze(0).expand(B, -1)
+        x = x.float()
+
+        if self.canale_tempo:                               # posizione come canale in ingresso (0, 1/3, 2/3, 1)
+            tempo = (t_idx.float() / (self.n_images - 1)).view(B, 1, T, 1, 1).expand(B, 1, T, H, W)
+            x = torch.cat([x, tempo], dim=1)
+
+        x = self.conv1(x)
+        for stage in (self.stage1, self.stage2, self.stage3, self.stage4, self.stage5, self.stage6):
+            x = stage[0](x)                                 # ConvBlock: un istante alla volta
+            x = stage[1](x, t_idx)                          # CBAM: pesi alle posizioni reali
+        x = x.permute(0, 2, 1, 3, 4)                        # (B, T, C, H, W)
+
+        if self.ltae:
+            x = self.temporal_attn(x, batch_positions=t_idx.float())
+        else:
+            if not self.canale_tempo and T < self.n_images:
+                raise Exception("ConvLSTM con istanti tolti: serve canale_tempo=True per sapere quale manca")
+            _, last_states = self.conv_lstm(x)
+            x = last_states[0][0]                           # (B, output_dim, 64, 64)
+
+        return x
+
+
 
 class Singlemodal_CAE_2d(nn.Module):
     def __init__(self, input_dim=2, output_dim=16, n_images=4, n_head=8, d_k=8, ltae=False):
@@ -749,7 +877,75 @@ class Singlemodal_CAE_2d(nn.Module):
         x = self.stage5(x)
         x = self.stage6(x)                                          # (batch, 64, 4, 256, 256)
         x = self.conv1(x)       
-        return x                                                 
+        return x                              
+
+
+class Singlemodal_CAE_2d_ltae(nn.Module):
+    def __init__(self, input_dim=2, output_dim=16, n_images=4, n_head=8, d_k=8, ltae=False, canale_tempo=False):
+        super(Singlemodal_CAE_2d_ltae, self).__init__()
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+        self.n_images = n_images
+        self.ltae = ltae
+        self.encoder = Singlemodal_Encoder_2d_ltae(input_dim=input_dim, output_dim=output_dim, n_images=n_images,
+                                              n_head=n_head, d_k=d_k, ltae=ltae, canale_tempo=canale_tempo)
+
+        
+        if self.ltae:  
+            self.decoder_pos_encoder = PositionalEncoder(d=self.output_dim, T=1000, repeat=None)
+        else:
+            None
+
+        # ConvLSTM per ricreare dimensione temporale iniziale:
+        # stesso input ripetuto 4 volte (output encoder), hidden state prende genera istante 1, poi aggiorna il suo stato -> istante 2 è diverso anche se input è lo stesso
+        # lstm dovrebbe imparare evoluzione temporale e stagionale
+        self.conv_lstm = ConvLSTM(input_dim=output_dim, hidden_dim=256, kernel_size=(3, 3),
+                                   num_layers=1, batch_first=True, bias=True, return_all_layers=False)
+
+        # stage 1-4: solo canali, dim spaziale (64x64) 
+        self.stage1 = nn.Sequential(NewDeconvBlock(256, kernel_size=(1, 3, 3), filters=[64, 64, 256], strides=(1, 1, 1)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        
+        self.stage2 = nn.Sequential(NewDeconvBlock(256, kernel_size=(1, 3, 3), filters=[64, 64, 256], strides=(1, 1, 1)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        
+        self.stage3 = nn.Sequential(NewDeconvBlock(256, kernel_size=(1, 3, 3), filters=[32, 32, 128], strides=(1, 1, 1)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        
+        self.stage4 = nn.Sequential(NewDeconvBlock(128, kernel_size=(1, 3, 3), filters=[32, 32, 128], strides=(1, 1, 1)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        
+        # stage 5-6: dim spaziale 64 -> 128 -> 256 
+        self.stage5 = nn.Sequential(NewDeconvBlock(128, kernel_size=(1, 3, 3), filters=[16, 16, 64], strides=(1, 2, 2)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        self.stage6 = nn.Sequential(NewDeconvBlock(64, kernel_size=(1, 3, 3), filters=[16, 16, 64], strides=(1, 2, 2)),
+                                     ltaeCBAM(n_images, reduction_ratio=1))
+        self.conv1 = nn.Conv3d(64, input_dim, kernel_size=(1, 7, 7), padding='same', stride=(1, 1, 1))
+
+    def forward(self, x, t_idx=None):
+        x = x.float()
+        x = self.encoder(x, t_idx)                          # MAE: posizioni reali degli istanti presenti
+
+        x = x.unsqueeze(1).expand(-1, self.n_images, -1, -1, -1)    # stesso input 4 volte -> (batch, 4, output_dim, 64, 64)
+
+        if self.ltae:
+            batch_positions = torch.arange(self.n_images, device=x.device).float().unsqueeze(0)   # (1, 4)
+            pos = self.decoder_pos_encoder(batch_positions)           # (1, 4, output_dim)
+            pos = pos.unsqueeze(-1).unsqueeze(-1)                      # (1, 4, output_dim, 1, 1)
+            x = x + pos                                                # broadcasting su batch, H, W
+
+        x, _ = self.conv_lstm(x)
+        x = x[0]                                                    # (batch, 4, 256, 64, 64)
+
+        x = x.permute(0, 2, 1, 3, 4)                                # (batch, 256, 4, 64, 64)
+        x = self.stage1(x)
+        x = self.stage2(x)
+        x = self.stage3(x)
+        x = self.stage4(x)
+        x = self.stage5(x)
+        x = self.stage6(x)                                          # (batch, 64, 4, 256, 256)
+        x = self.conv1(x)       
+        return x                                                                        
 
 
 

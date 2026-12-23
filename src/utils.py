@@ -806,66 +806,195 @@ def _true_color_rgb(raw_opt, rgb_idx, gain=2.5, gamma=2.2):
         "saturi_%": round(100.0 * float((rgb >= 0.999).mean()), 2),
     }
     return rgb, stats
- 
- 
+
+
+def _ndwi(raw_opt, idx_green, idx_nir):
+
+    green = raw_opt[idx_green]                         # (T, H, W)
+    nir = raw_opt[idx_nir]
+    den = green + nir
+    with np.errstate(divide='ignore', invalid='ignore'):
+        ndwi = (green - nir) / den
+    ndwi = np.where(np.abs(den) > 1e-6, ndwi, np.nan)
+    ndwi = np.clip(ndwi, -1.0, 1.0)
+    ndwi = (ndwi + 1.0) / 2.0
+    ndwi = np.nan_to_num(ndwi, nan=0.0).astype(np.float32)
+    return ndwi[None]
+
+def _list_zip_members(data_root, folder, pattern):
+    """
+    Indicizza gli zip di una cartella (es. OPT/OPT_1.zip ... OPT_6.zip) senza estrarre nulla.
+    Riconosce i file dal NOME (basename), qualunque sia la cartella interna allo zip.
+    pattern: regex con un gruppo che cattura l'ID, es. r"^(.*)_S2L2A\.zarr\.zip$".
+    Ritorna (lista di zip handle aperti, {ID: (zip_handle, nome membro)}).
+    Gli handle vanno chiusi dal chiamante.
+    """
+    folder_dir = os.path.join(data_root, folder)
+    if not os.path.isdir(folder_dir):
+        raise Exception(f"cartella {folder_dir} non trovata, contenuto di {data_root}: {sorted(os.listdir(data_root))}")
+    zip_paths = sorted(os.path.join(folder_dir, n) for n in os.listdir(folder_dir) if n.endswith(".zip"))
+    if not zip_paths:
+        raise Exception(f"nessuno zip in {folder_dir}")
+
+    handles, members = [], {}
+    for zip_path in zip_paths:
+        zf = zipfile.ZipFile(zip_path, 'r')
+        handles.append(zf)
+        for name in zf.namelist():
+            m = pattern.match(os.path.basename(name))
+            if m:
+                members[m.group(1)] = (zf, name)
+
+    if not members:
+        esempio = handles[0].namelist()[:5]
+        for zf in handles:
+            zf.close()
+        raise Exception(f"nessun file riconosciuto in {folder_dir} con {pattern.pattern}, esempio di membri: {esempio}")
+    print(f"OK -> {folder}: {len(zip_paths)} zip, {len(members)} serie", flush=True)
+    return handles, members
+
+def _list_tif_members(data_root, folder, sensor, n_images):
+    """
+    Indicizza gli zip di una cartella (es. SAR/SAR_1.zip ... SAR_6.zip) senza estrarre nulla.
+    Un tif per istante: "{ID}_{sensor}_t{t}.tif" (gli istanti di una serie possono stare in zip diversi).
+    Ritorna (zip handle aperti, {ID: {t: (zip_handle, nome membro)}}), solo serie con tutti gli istanti 1..n_images.
+    """
+    folder_dir = os.path.join(data_root, folder)
+    if not os.path.isdir(folder_dir):
+        raise Exception(f"cartella {folder_dir} non trovata, contenuto di {data_root}: {sorted(os.listdir(data_root))}")
+    zip_paths = sorted(os.path.join(folder_dir, n) for n in os.listdir(folder_dir) if n.endswith(".zip"))
+    if not zip_paths:
+        raise Exception(f"nessuno zip in {folder_dir}")
+
+    pattern = re.compile(r"^(.*)_" + re.escape(sensor) + r"_t(\d+)\.tif$")
+    handles, trovati = [], {}
+    for zip_path in zip_paths:
+        zf = zipfile.ZipFile(zip_path, 'r')
+        handles.append(zf)
+        for name in zf.namelist():
+            m = pattern.match(os.path.basename(name))
+            if m:
+                trovati.setdefault(m.group(1), {})[int(m.group(2))] = (zf, name)
+
+    if not trovati:
+        esempio = handles[0].namelist()[:5]
+        for zf in handles:
+            zf.close()
+        raise Exception(f"nessun tif riconosciuto in {folder_dir} con {pattern.pattern}, esempio: {esempio}")
+
+    attesi = set(range(1, n_images + 1))
+    complete = {ID: ist for ID, ist in trovati.items() if attesi <= set(ist)}
+    print(f"OK -> {folder}: {len(zip_paths)} zip, {len(complete)} serie complete, "
+          f"{len(trovati) - len(complete)} con istanti mancanti", flush=True)
+    return handles, complete
+
+def _read_tif_series(istanti, n_images):
+    """
+    Legge i tif di una serie direttamente dallo zip (senza estrarre) e li impila.
+    istanti: {t: (zip_handle, nome)}. Ritorna (array (C, T, H, W) float32 con NaN, descrizioni delle bande).
+    """
+    serie, descr = [], None
+    for t in range(1, n_images + 1):
+        zf, name = istanti[t]
+        with rasterio.MemoryFile(zf.read(name)) as mem, mem.open() as src:
+            img = src.read().astype(np.float32)                 # (C, H, W)
+            if src.nodata is not None:
+                img[img == src.nodata] = np.nan
+            if descr is None:
+                descr = list(src.descriptions)
+        serie.append(img)
+    forme = {s.shape for s in serie}
+    if not len(forme) == 1:
+        raise Exception(f"istanti con forme diverse: {forme}")
+    data = np.stack(serie, axis=1)                              # (C, T, H, W)
+    return np.where(data < -1000, np.nan, data), descr
+
+
+def _norm_banda(nome):
+    """'B02' -> 'B2', 'vv' -> 'VV': per confrontare i nomi delle bande senza badare a maiuscole e zeri."""
+    return re.sub(r"^B0(\d)$", r"B\1", str(nome).strip().upper())
+
+
+def _select_bands(raw, descr, wanted, sensore, avvisi):
+    """
+    Seleziona le bande `wanted` PER NOME se il tif ha le descrizioni delle bande, altrimenti
+    assume che il tif contenga esattamente `wanted` in quell'ordine (come faceva il loader, img[:n_channels]).
+    avvisi: set condiviso, per stampare l'avviso sull'ordine una volta sola per sensore.
+    """
+    if descr and all(descr):
+        nomi = [_norm_banda(d) for d in descr]
+        mancanti = [b for b in wanted if _norm_banda(b) not in nomi]
+        if mancanti:
+            raise Exception(f"{sensore}: bande mancanti {mancanti}, disponibili nel tif: {descr}")
+        return raw[[nomi.index(_norm_banda(b)) for b in wanted]]
+    if not raw.shape[0] == len(wanted):
+        raise Exception(f"{sensore}: tif senza nomi delle bande e con {raw.shape[0]} bande, attese {len(wanted)}: "
+                        f"impossibile sapere quali sono")
+    if sensore not in avvisi:
+        print(f"ATTENZIONE -> {sensore}: tif senza nomi delle bande, assumo l'ordine {wanted}", flush=True)
+        avvisi.add(sensore)
+    return raw
+
+
 @handler()
 def crop_norm_artifact(
-    series_list_artifact: str = "nomi_serie_bilanciato_v2",   # artifact .txt con un ID di serie per riga; "" = TUTTE le serie trovate negli split
-    anomalies_artifact: str = "Floods_Anomalies_v2",
-    splits: list = None,            # None -> ["train", "val", "test"], gli ID vengono cercati in tutte e tre
-    output_name: str = "Floods_Anomalies_v2_crop_norm_full",
+    series_list_artifact: str = "tutte",                  # "tutte" = tutte le serie trovate; altrimenti artifact .txt con un ID per riga
+    anomalies_artifact: str = "Floods_Standard",          # sorgente: SAR/SAR_N.zip e OPT/OPT_N.zip, un tif per istante
+    output_name: str = "Floods_Standard_crop_norm_5b_ndwi",
     max_part_gb: float = 15.0,
     max_series: int = 0,            # 0 = nessun limite; N > 0 = solo le prime N (ordine alfabetico) per una prova veloce
     rgb_gain: float = 2.5,          # guadagno fisso della normalizzazione OPT_RGB
     rgb_gamma: float = 2.2,         # gamma della normalizzazione OPT_RGB (1.0 = lineare, piu' scuro)
-    include_mask: bool = True,      # True: aggiunge MASK/ (serve MASK.tar in ogni split); False: solo SAR/, OPT/, OPT_RGB/
-    patch_size: int = 256,          # ritaglio centrato + padding a zero, come nel loader delle serie normali
+    patch_size: int = 256,          # ritaglio centrato + padding a zero
     invalid_as_zero: bool = False,  # True: i pixel non validi contano come zeri nei percentili (vedi _percentile_normalize)
+    n_images: int = 4,              # istanti per serie (t1 ... t4)
 ):
     """
-    Artifact unico con 3 o 4 cartelle, stesse serie in ognuna (un {ID}.npy per serie, in partNN.zip):
-      SAR/      (2, 4, H, W)  float32 [0,1], percentili 2-98 (come sempre)
-      OPT/      (10, 4, H, W) float32 [0,1], percentili 2-98 (come sempre)
-      OPT_RGB/  (3, 4, H, W)  float32 [0,1], R,G,B (B4,B3,B2) con normalizzazione true color per la visualizzazione
-      MASK/     (H, W)        uint8, classi 0 = niente, 1 = acqua, 2 = flood (una per serie);
-                solo con include_mask=True
-    Con include_mask=False non serve MASK.tar e rasterio non viene nemmeno importato.
- 
-    SAR/ e OPT/ seguono la stessa pipeline di Singlemodal_Loader._load_and_process delle serie
-    normali: ritaglio centrato a patch_size, percentili 2-98 globali sulla serie, clip [0,1],
-    padding a zero. Vedi _percentile_normalize per l'unica differenza (pixel non validi = NaN).
+    Artifact unico con 3 cartelle, stesse serie in ognuna (un {ID}.npy per serie, in partNN.zip):
+      SAR/      (2, T, 256, 256)  float32 [0,1]: VV, VH, percentili 2-98 sulla serie
+      OPT/      (6, T, 256, 256)  float32 [0,1]: B2, B3, B8, B11, B12 (percentili 2-98 sulle 5 bande) + NDWI
+                                  (calcolato sui grezzi, (NDWI + 1) / 2)
+      OPT_RGB/  (3, T, 256, 256)  float32 [0,1]: B4, B3, B2 true color, solo per la visualizzazione
+    Sorgente: tif "{ID}_SAR_t{t}.tif" e "{ID}_OPT_t{t}.tif" dentro gli zip delle cartelle SAR/ e OPT/.
+    Pipeline: ritaglio centrato -> percentili sul ritaglio -> normalizzazione e clip [0,1] -> padding a zero.
     """
- 
+    max_series = int(max_series)
+    n_images = int(n_images)
+    patch_size = int(patch_size)
+    invalid_as_zero = str(invalid_as_zero).lower() == "true"
+
     project_data = dh.get_project("datasets")
     max_part_bytes = int(max_part_gb * 1024 ** 3)
- 
-    if splits is None:
-        splits = ["train", "val", "test"]
- 
+
     sar_bands = ["vv", "vh"]
-    opt_bands_project = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
-    opt_band_map = {b: ("B0" + b[1:] if len(b) == 2 and b[1].isdigit() else b) for b in opt_bands_project}
-    rgb_idx = [opt_bands_project.index(b) for b in ("B4", "B3", "B2")]   # R, G, B -> [2, 1, 0]
- 
-    local_root = "/data/floods_anomalies_cache_upload"
+    opt_bands_project = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]   # bande lette, in quest'ordine
+    rgb_idx = [opt_bands_project.index(b) for b in ("B4", "B3", "B2")]                     # R, G, B -> [2, 1, 0]
+
+    # OPT/: 5 bande + NDWI
+    opt_bands_sel = ["B2", "B3", "B8", "B11", "B12"]
+    opt_sel_idx = [opt_bands_project.index(b) for b in opt_bands_sel]                      # -> [0, 1, 6, 8, 9]
+    idx_green, idx_nir = opt_bands_project.index("B3"), opt_bands_project.index("B8")
+
+    local_root = "/data/floods_cache_upload"
     shutil.rmtree(local_root, ignore_errors=True)
     os.makedirs(local_root, exist_ok=True)
- 
+
     cache_dirs = {
-        "SAR": "/data/cache_anom_SAR",
-        "OPT": "/data/cache_anom_OPT",
-        "OPT_RGB": "/data/cache_anom_OPT_RGB",
+        "SAR": "/data/cache_new_SAR",
+        "OPT": "/data/cache_new_OPT",
+        "OPT_RGB": "/data/cache_new_OPT_RGB",
     }
-    if include_mask:
-        cache_dirs["MASK"] = "/data/cache_anom_MASK"
     for d in cache_dirs.values():
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d, exist_ok=True)
- 
-    all_series = not series_list_artifact or not series_list_artifact.strip()
+
+    # lista delle serie
+    print(f"series_list_artifact ricevuto: {series_list_artifact!r}", flush=True)
+    all_series = (series_list_artifact is None
+                  or series_list_artifact.strip().lower() in ("", "tutte", "all", "none"))
     if all_series:
         wanted_ids = set()
-        print("Nessuna lista: elaboro TUTTE le serie trovate negli split"
+        print("Nessuna lista: elaboro TUTTE le serie trovate"
               + (f" (al massimo {max_series})" if max_series > 0 else ""), flush=True)
     else:
         print(f"Lista serie richieste: {series_list_artifact}", flush=True)
@@ -875,157 +1004,100 @@ def crop_norm_artifact(
         if max_series > 0:
             wanted_ids = set(sorted(wanted_ids)[:max_series])
         print(f"OK -> {len(wanted_ids)} serie richieste", flush=True)
- 
+
     print(f"Download: {anomalies_artifact}", flush=True)
-    anom_path = project_data.get_artifact(anomalies_artifact).download("/data/anomalies")
+    anom_path = project_data.get_artifact(anomalies_artifact).download("/data/dati_grezzi")
     print("OK -> Download terminato", flush=True)
- 
-    remaining = set(wanted_ids)
-    processed_ids = set()           # ID gia' tentati: non li rifaccio se compaiono in due split
-    n_attempted = 0
+
     n_ok, n_failed = 0, 0
-    n_with_flood, n_shape_mismatch = 0, 0
-    extract_tmp = "/data/anomalies_extract_tmp"
- 
+    all_handles = []
+
     try:
-        for split in splits:
-            if not all_series and not remaining:
-                break
-            if all_series and max_series > 0 and n_attempted >= max_series:
-                break
- 
-            split_dir = os.path.join(anom_path, split)
-            if not os.path.isdir(split_dir):
-                print(f"EXC -> split '{split}' non trovato in {anom_path}, salto", flush=True)
-                continue
- 
-            print(f"Indicizzazione split '{split}'...", flush=True)
-            handles_s1, groups_s1 = _list_zarr_groups(split_dir, "S1RTC")
-            handles_s2, groups_s2 = _list_zarr_groups(split_dir, "S2L2A")
-            handles_m, members_m = _list_mask_members(split_dir) if include_mask else ([], {})
-            all_handles = handles_s1 + handles_s2 + handles_m
- 
-            if not groups_s1 or not groups_s2:
-                print(f"EXC -> nessun tar S1RTC/S2L2A trovato in '{split}', salto", flush=True)
-                for tf in all_handles:
-                    tf.close()
-                continue
- 
-            available_here = (set(groups_s1) & set(groups_s2)) - processed_ids
-            if not all_series:
-                available_here &= remaining
-            ids_here = sorted(available_here)
-            if all_series and max_series > 0:
-                ids_here = ids_here[:max_series - n_attempted]
-            n_attempted += len(ids_here)
-            print(f"OK -> {len(ids_here)} serie da elaborare in '{split}' "
-                  f"({len(handles_s1)} parte/i S1RTC, {len(handles_s2)} parte/i S2L2A"
-                  + (f", {len(members_m)} maschere)" if include_mask else ")"), flush=True)
- 
-            for ID in ids_here:
-                try:
-                    if include_mask and ID not in members_m:
-                        raise ValueError("maschera mancante in MASK.tar di questo split")
- 
-                    os.makedirs(extract_tmp, exist_ok=True)
-                    tf_s1, names_s1 = groups_s1[ID]
-                    tf_s2, names_s2 = groups_s2[ID]
-                    for name in names_s1:
-                        tf_s1.extract(name, extract_tmp)
-                    for name in names_s2:
-                        tf_s2.extract(name, extract_tmp)
-                    if include_mask:
-                        tf_m, name_m = members_m[ID]
-                        tf_m.extract(name_m, extract_tmp)
- 
-                    s1_group_path = os.path.join(extract_tmp, "S1RTC", f"{ID}_S1RTC.zarr.zip")
-                    s2_group_path = os.path.join(extract_tmp, "S2L2A", f"{ID}_S2L2A.zarr.zip")
- 
-                    raw_sar = _read_zarr_bands(s1_group_path, sar_bands)
-                    raw_opt = _read_zarr_bands(s2_group_path, opt_bands_project, band_name_map=opt_band_map)
-                    raw_hw = raw_opt.shape[2:]                      # dimensioni prima del ritaglio
- 
-                    # stesso ordine delle serie normali: ritaglio -> percentili sul ritaglio -> normalizzo -> padding
-                    raw_sar = _center_crop(raw_sar, patch_size)
-                    raw_opt = _center_crop(raw_opt, patch_size)
-                    invalid_sar = 100.0 * float(np.isnan(raw_sar).mean())
-                    invalid_opt = 100.0 * float(np.isnan(raw_opt).mean())
- 
-                    im_sar = _pad_to(_percentile_normalize(raw_sar, invalid_as_zero), patch_size)
-                    im_opt = _pad_to(_percentile_normalize(raw_opt, invalid_as_zero), patch_size)
-                    im_rgb, rgb_stats = _true_color_rgb(raw_opt, rgb_idx, gain=rgb_gain, gamma=rgb_gamma)
-                    im_rgb = _pad_to(im_rgb, patch_size)
- 
-                    if include_mask:
-                        with rasterio.open(os.path.join(extract_tmp, name_m)) as src:
-                            mask = src.read(1)
-                        mask = np.clip(mask, 0, 255).astype(np.uint8)
-                        if mask.shape != tuple(raw_hw):
-                            n_shape_mismatch += 1
-                            if n_shape_mismatch <= 5:
-                                print(f"ATTENZIONE -> {ID}: maschera {mask.shape} diversa dall'immagine "
-                                      f"{tuple(raw_hw)}", flush=True)
-                        mask = _pad_to(_center_crop(mask, patch_size), patch_size)
- 
-                    # scrivo le cartelle solo a serie completata, cosi' gli ID sono sempre gli stessi ovunque
-                    np.save(os.path.join(cache_dirs["SAR"], f"{ID}.npy"), im_sar)
-                    np.save(os.path.join(cache_dirs["OPT"], f"{ID}.npy"), im_opt)
-                    np.save(os.path.join(cache_dirs["OPT_RGB"], f"{ID}.npy"), im_rgb)
-                    if include_mask:
-                        np.save(os.path.join(cache_dirs["MASK"], f"{ID}.npy"), mask)
-                        if (mask == 2).any():
-                            n_with_flood += 1
- 
-                    n_ok += 1
-                    if n_ok <= 3 or n_ok % 500 == 0:
-                        print(f"  [{n_ok}] {ID} | immagine {tuple(raw_hw)} -> {im_opt.shape[2:]} | pixel non validi: "
-                              f"SAR {invalid_sar:.2f}%, OPT {invalid_opt:.2f}% | OPT_RGB {rgb_stats}", flush=True)
-                except Exception as e:
-                    n_failed += 1
-                    print(f"EXC -> serie {ID} ({split}): {e}", flush=True)
-                finally:
-                    shutil.rmtree(extract_tmp, ignore_errors=True)
- 
-            processed_ids.update(ids_here)
-            remaining -= set(ids_here)
-            for tf in all_handles:
-                tf.close()
- 
+        # indicizzazione: {ID: {t: (zip_handle, nome tif)}}, solo serie con tutti gli istanti
+        print("Indicizzazione cartelle SAR e OPT...", flush=True)
+        handles_s1, members_s1 = _list_tif_members(anom_path, "SAR", "SAR", n_images)
+        all_handles += handles_s1
+        handles_s2, members_s2 = _list_tif_members(anom_path, "OPT", "OPT", n_images)
+        all_handles += handles_s2
+        avvisi = set()
+
+        available = set(members_s1) & set(members_s2)
+        print(f"OK -> {len(available)} serie complete sia SAR sia OPT", flush=True)
+
         if all_series:
-            print(f"OK -> {n_ok} serie processate, {n_failed} fallite", flush=True)
+            ids = sorted(available)
+            if max_series > 0:
+                ids = ids[:max_series]
         else:
-            print(f"OK -> {n_ok} serie processate, {n_failed} fallite, {len(remaining)} mai trovate in nessuno split", flush=True)
-        if include_mask:
-            print(f"OK -> {n_with_flood} serie con almeno un pixel flood (classe 2), "
-                  f"{n_shape_mismatch} con maschera di forma diversa dall'immagine", flush=True)
-        if not all_series and remaining:
-            esempio = sorted(remaining)[:10]
-            print(f"EXC -> {len(remaining)} ID richiesti non trovati, esempio: {esempio}", flush=True)
- 
+            ids = sorted(available & wanted_ids)
+            mancanti = wanted_ids - available
+            if mancanti:
+                print(f"EXC -> {len(mancanti)} ID richiesti non trovati, esempio: {sorted(mancanti)[:10]}", flush=True)
+        print(f"OK -> {len(ids)} serie da elaborare", flush=True)
+
+        for ID in ids:
+            try:
+                # lettura grezza (C, T, H, W) con NaN, bande selezionate per nome (o per ordine, vedi _select_bands)
+                raw_sar, descr_sar = _read_tif_series(members_s1[ID], n_images)
+                raw_opt, descr_opt = _read_tif_series(members_s2[ID], n_images)
+                raw_sar = _select_bands(raw_sar, descr_sar, sar_bands, "SAR", avvisi)
+                raw_opt = _select_bands(raw_opt, descr_opt, opt_bands_project, "OPT", avvisi)
+                raw_hw = raw_opt.shape[2:]                                              # dimensioni prima del ritaglio
+
+                # ritaglio -> percentili sul ritaglio -> normalizzo -> padding
+                raw_sar = _center_crop(raw_sar, patch_size)
+                raw_opt = _center_crop(raw_opt, patch_size)
+                invalid_sar = 100.0 * float(np.isnan(raw_sar).mean())
+                invalid_opt = 100.0 * float(np.isnan(raw_opt).mean())
+
+                im_sar = _pad_to(_percentile_normalize(raw_sar, invalid_as_zero), patch_size)   # (2, T, H, W)
+
+                im_opt = _percentile_normalize(raw_opt[opt_sel_idx], invalid_as_zero)          # (5, T, H, W)
+                im_ndwi = _ndwi(raw_opt, idx_green, idx_nir)                                   # (1, T, H, W)
+                im_opt = _pad_to(np.concatenate([im_opt, im_ndwi], axis=0), patch_size)        # (6, T, H, W)
+                if not im_opt.shape[0] == len(opt_bands_sel) + 1:
+                    raise Exception(f"OPT con {im_opt.shape[0]} canali, attesi {len(opt_bands_sel) + 1}")
+
+                im_rgb, rgb_stats = _true_color_rgb(raw_opt, rgb_idx, gain=rgb_gain, gamma=rgb_gamma)
+                im_rgb = _pad_to(im_rgb, patch_size)                                           # (3, T, H, W)
+
+                # scrivo le cartelle solo a serie completata, cosi' gli ID sono gli stessi ovunque
+                np.save(os.path.join(cache_dirs["SAR"], f"{ID}.npy"), im_sar)
+                np.save(os.path.join(cache_dirs["OPT"], f"{ID}.npy"), im_opt)
+                np.save(os.path.join(cache_dirs["OPT_RGB"], f"{ID}.npy"), im_rgb)
+
+                n_ok += 1
+                if n_ok <= 3 or n_ok % 500 == 0:
+                    print(f"  [{n_ok}] {ID} | immagine {tuple(raw_hw)} -> SAR {im_sar.shape}, OPT {im_opt.shape} | "
+                          f"pixel non validi: SAR {invalid_sar:.2f}%, OPT {invalid_opt:.2f}% | OPT_RGB {rgb_stats}",
+                          flush=True)
+            except Exception as e:
+                n_failed += 1
+                print(f"EXC -> serie {ID}: {e}", flush=True)
+
+        print(f"OK -> {n_ok} serie processate, {n_failed} fallite", flush=True)
         if n_ok == 0:
             return "TERMINATO -> nessuna serie processata, controlla i log EXC sopra"
- 
+
         for label in cache_dirs:
             _write_cache_parts(cache_dirs[label], local_root, label, max_part_bytes)
- 
+
         print("Upload dell'intera cartella come artifact unico...", flush=True)
-        project_data.log_artifact(
-            name=output_name,
-            kind='artifact',
-            source=local_root,
-        )
+        project_data.log_artifact(name=output_name, kind='artifact', source=local_root)
         print(f"OK -> artifact unico caricato ({output_name})", flush=True)
- 
+
         shutil.rmtree(local_root, ignore_errors=True)
         print("OK -> pulizia locale completata", flush=True)
- 
+
     except Exception as e:
         print(f"EXC -> costruzione cache fallita: {e}", flush=True)
         print(traceback.format_exc(), flush=True)
- 
+    finally:
+        for h in all_handles:
+            h.close()
+
     folders = ", ".join(f"{k}/" for k in cache_dirs)
-    flood_info = f"{n_with_flood} con flood, " if include_mask else ""
-    return f"TERMINATO -> {n_ok} serie in '{output_name}' ({folders}), {flood_info}{n_failed} fallite"
+    return f"TERMINATO -> {n_ok} serie in '{output_name}' ({folders}), {n_failed} fallite"
 
 
 def save_reconstruction_pngs(model, x, save_dir="reconstruction_img", prefix="series", channels=None, device=None):
